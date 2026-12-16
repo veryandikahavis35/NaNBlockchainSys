@@ -45,6 +45,54 @@ describe("TelegramBot", () => {
   });
 });
 
+describe("TelegramBot on a bad connection", () => {
+  /** Answers each send with the next step: "down" = connection lost, otherwise the JSON reply. */
+  const flaky = (steps: ("down" | object)[], o: { giveUpMs?: number } = {}) => {
+    const delivered: string[] = [], warned: string[] = [];
+    let calls = 0;
+    const fetchFn = (async (_url: string, init: RequestInit) => {
+      const step = steps[calls++] ?? { ok: true, result: {} };
+      if (step === "down") throw new TypeError("fetch failed");
+      if ((step as { ok: boolean }).ok) delivered.push(JSON.parse(String(init.body)).text);
+      return new Response(JSON.stringify(step));
+    }) as typeof fetch;
+    const b = new TelegramBot({ token: "1:a", allowedChatIds: [1], fetchFn, minIntervalMs: 0, retryMs: 1, ...o, log: { info: () => {}, warn: (_x, m) => warned.push(m ?? "") } });
+    return { b, delivered, warned, calls: () => calls };
+  };
+  const wait = (ms = 60) => new Promise((r) => setTimeout(r, ms));
+
+  it("sends a message again until it arrives, once and in order", async () => {
+    const { b, delivered, calls } = flaky(["down", "down", "down"]);
+    b.broadcast("SELL");
+    b.broadcast("BUY");
+    await wait();
+    expect(delivered).toEqual(["SELL", "BUY"]);
+    expect(calls()).toBe(5);
+  });
+
+  it("does not repeat a message Telegram refuses, and goes on with the next one", async () => {
+    const { b, delivered, calls } = flaky([{ ok: false, error_code: 400, description: "Bad Request: can't parse entities" }]);
+    b.broadcast("<broken");
+    b.broadcast("next");
+    await wait();
+    expect(delivered).toEqual(["next"]);
+    expect(calls()).toBe(2);
+  });
+
+  it("retries a Telegram server error and gives up only after the limit", async () => {
+    const bad = { ok: false, error_code: 502, description: "Bad Gateway" };
+    const once = flaky([bad]);
+    once.b.broadcast("x");
+    await wait();
+    expect(once.delivered).toEqual(["x"]);
+    const never = flaky(Array(1000).fill("down"), { giveUpMs: 20 });
+    never.b.broadcast("lost");
+    await wait(150);
+    expect(never.delivered).toEqual([]);
+    expect(never.warned.at(-1)).toContain("dropping");
+  });
+});
+
 describe("formatting", () => {
   it("formats signed base units", () => {
     expect(formatUnits("-500000000", 9)).toBe("-0.5");

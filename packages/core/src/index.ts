@@ -19,3 +19,5 @@ export * from "./telegram.ts";
 export * from "./tx-fetcher.ts";
 export * from "./format.ts";
 export * from "./address-check.ts";
+export * from "./paper-positions.ts";
+export * from "./dry-run.ts";

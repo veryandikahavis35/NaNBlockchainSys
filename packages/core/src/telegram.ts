@@ -7,6 +7,10 @@ export interface TelegramOptions {
   log?: { info: (o: object, m?: string) => void; warn: (o: object, m?: string) => void };
   /** Min ms between messages (Telegram allows ~1 msg/s per chat). */
   minIntervalMs?: number;
+  /** First wait before a failed message is sent again (doubles up to 30 s). */
+  retryMs?: number;
+  /** A message that still cannot be sent after this long is dropped (default 30 min). */
+  giveUpMs?: number;
 }
 
 export type CommandHandler = (args: string[], chatId: number) => Promise<string>;
@@ -16,7 +20,7 @@ export type CommandHandler = (args: string[], chatId: number) => Promise<string>
  * Only chat IDs in the allowlist can run commands or receive alerts.
  */
 export class TelegramBot {
-  private readonly queue: { chatId: number; text: string }[] = [];
+  private readonly queue: { chatId: number; text: string; tries?: number; since?: number }[] = [];
   private sending = false;
   private offset = 0;
   private polling = false;
@@ -40,9 +44,11 @@ export class TelegramBot {
       body: JSON.stringify(body),
       signal: signal ?? AbortSignal.timeout(15_000),
     });
-    const json = (await res.json()) as { ok: boolean; result?: T; description?: string; parameters?: { retry_after?: number } };
+    const json = (await res.json()) as { ok: boolean; result?: T; error_code?: number; description?: string; parameters?: { retry_after?: number } };
     if (!json.ok) {
-      const err = new Error(`telegram ${method}: ${json.description ?? res.status}`) as Error & { retryAfter?: number };
+      const err = new Error(`telegram ${method}: ${json.description ?? res.status}`) as Error & { retryAfter?: number; rejected?: boolean };
+      const code = json.error_code ?? res.status;
+      err.rejected = code >= 400 && code < 500 && code !== 429; // Telegram refuses this message: sending it again will not help
       if (json.parameters?.retry_after) err.retryAfter = json.parameters.retry_after;
       throw err;
     }
@@ -70,7 +76,16 @@ export class TelegramBot {
             await new Promise((r) => setTimeout(r, retryAfter * 1000));
             continue;
           }
-          this.o.log?.warn({ err: (err as Error).message }, "telegram send failed; dropping message");
+          // A lost connection must not lose the message. The order is kept, so a later message waits for this one.
+          m.tries = (m.tries ?? 0) + 1;
+          m.since ??= Date.now();
+          const gone = (err as { rejected?: boolean }).rejected || Date.now() - m.since >= (this.o.giveUpMs ?? 1_800_000);
+          if (!gone) {
+            if (m.tries === 1) this.o.log?.warn({ err: (err as Error).message }, "telegram send failed; will retry");
+            await new Promise((r) => setTimeout(r, Math.min(30_000, (this.o.retryMs ?? 500) * 2 ** Math.min(m.tries! - 1, 10))));
+            continue;
+          }
+          this.o.log?.warn({ err: (err as Error).message, tries: m.tries }, "telegram send failed; dropping message");
           this.queue.shift();
         }
         await new Promise((r) => setTimeout(r, this.o.minIntervalMs ?? 1100));

@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Runs ON THE VPS (Ubuntu x86_64), called by 1-pasang.ps1 and 2-pindah.ps1.
+# Runs ON THE VPS (Ubuntu x86_64), called by 1-pasang.ps1, 2-pindah.ps1 and 4-perbarui.ps1.
 #   sudo bash setup-vps.sh pasang   install Node + code + .env + service (does NOT start the trader)
+#   sudo bash setup-vps.sh perbarui  new code for a running trader; goes back to the old code if it does not start
 #   sudo bash setup-vps.sh pindah   put the targets/ data in place, then start the trader
 # Paper trading only: no private key, no signing, and no port is opened.
 set -euo pipefail
 
-APP=/opt/solbot
+APP="${APP:-/opt/solbot}"
+WAIT="${WAIT:-900}"; STEP="${STEP:-10}"
 SVC=solbot
 NODE_VER=v22.24.0
 NODE_SHA=d97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2
@@ -120,8 +122,58 @@ pindah() {
   echo "PINDAH SELESAI. Trader jalan di VPS dan menyala sendiri setelah VPS restart."
 }
 
+# Tokens bought since the trader started whose sell is not in all three CSVs yet (only for version 1, which lost them in a restart).
+open_mints() {
+  local f t m g
+  for f in "$APP"/targets/paper-*-live-exit240.csv; do
+    awk -F, -v s="$START" '/,BUY,/ && $1 >= s { print $1, $2 }' "$f" | while read -r t m; do
+      for g in "$f" "${f%.csv}-real.csv" "${f%.csv}-cicil.csv"; do
+        awk -F, -v t="$t" -v m="$m" '$2 == m && $1 >= t && /,SELL,/ { ok = 1 } END { exit !ok }' "$g" || echo "$m"
+      done
+    done
+  done | sort -u
+}
+KODE="package.json package-lock.json tsconfig.json tsconfig.base.json packages apps scripts"
+perbarui() {
+  [ -f "$SRC/solbot-kode.tgz" ] || die "solbot-kode.tgz tidak ada"
+  [ -f "$APP/.env" ] || die "jalankan 1-pasang.ps1 dulu"
+  export PATH="$NODE_DIR/bin:$PATH"
+  local new left o since
+  new="$(mktemp -d)"; tar -xzf "$SRC/solbot-kode.tgz" -C "$new" --no-same-owner
+  cmp -s "$new/package-lock.json" "$APP/package-lock.json" || die "paket npm berubah; pakai 1-pasang.ps1 lalu restart"
+  if systemctl is-active --quiet "$SVC" && [ ! -f "$APP/targets/paper-positions.json" ]; then
+    # TZ=UTC: GNU date cannot parse the "WIB" that systemctl prints on this VPS.
+    START="$(date -u -d "$(TZ=UTC systemctl show "$SVC" -p ActiveEnterTimestamp --value)" +%Y-%m-%dT%H:%M:%S)"
+    left=$WAIT
+    while o="$(open_mints)"; [ -n "$o" ]; do
+      [ "$left" -gt 0 ] || die "masih ada posisi terbuka; belum diperbarui, trader lama tetap jalan. Ulangi nanti."
+      echo "Menunggu posisi terbuka selesai: $(echo "$o" | wc -l) token"
+      sleep "$STEP"; left=$((left - STEP))
+    done
+  fi
+  # shellcheck disable=SC2086
+  tar -czf "$APP/kode-sebelum.tgz" -C "$APP" $KODE
+  cp -a "$APP/targets/paper-goal.json" "$APP/paper-goal.sebelum.json" 2>/dev/null || true
+  since="$(date '+%Y-%m-%d %H:%M:%S')"
+  systemctl stop "$SVC"
+  cp -r "$new"/. "$APP/"; rm -rf "$new"
+  systemctl start "$SVC"
+  for _ in $(seq 1 12); do
+    sleep "$STEP"
+    if journalctl -u "$SVC" --since "$since" -o cat --no-pager | grep -F 'Memantau semua target' >/dev/null; then
+      journalctl -u "$SVC" --since "$since" -o cat --no-pager | grep -E 'TARGET|POSISI DILANJUTKAN|peringatan' || true
+      echo "PERBARUI SELESAI. Trader memakai kode baru."
+      return
+    fi
+  done
+  journalctl -u "$SVC" --since "$since" -n 30 -o cat --no-pager || true
+  systemctl stop "$SVC"; tar -xzf "$APP/kode-sebelum.tgz" -C "$APP" --no-same-owner; systemctl start "$SVC"
+  die "kode baru tidak mau jalan; kode lama sudah dikembalikan dan dinyalakan lagi"
+}
+
 case "${1:-}" in
   pasang) pasang ;;
   pindah) pindah ;;
-  *) die "pakai: setup-vps.sh pasang|pindah" ;;
+  perbarui) perbarui ;;
+  *) die "pakai: setup-vps.sh pasang|pindah|perbarui" ;;
 esac

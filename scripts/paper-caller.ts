@@ -21,7 +21,7 @@
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import WebSocket from "ws";
-import { Metrics, SolanaRpcProvider, TelegramBot, TxFetcher, short, type RpcTransaction, type SignatureInfo } from "@swi/core";
+import { DryRunner, Metrics, SolanaRpcProvider, TelegramBot, TxFetcher, isOpen, loadControl, loadPositions, resumeAt, saveControl, savePositions, short, toSaved, type CicilSnap, type CicilTodo, type RpcTransaction, type DryResult, type SavedPosition, type SignatureInfo } from "@swi/core";
 
 const MODE = process.argv[2] ?? "backtest";
 const ARG = Number(process.argv[3] ?? (MODE === "live" ? 0 : 400));
@@ -66,6 +66,24 @@ const REAL = {
 };
 const realRules = `REALISTIS: telat beli ${REAL.latBuy / 1000}s / jual ${REAL.latSell / 1000}s · tx gagal ${Math.round(REAL.fail * 100)}% · batas slippage ${Math.round(REAL.slipTol * 100)}% · priority fee ${REAL.prio} SOL/tx · price impact ${(REAL.impact * 100).toFixed(1)}% · MEV 0-${(REAL.mev * 100).toFixed(0)}% per sisi`;
 type RealBuy = { ok: true; tokens: number; solIn: number; px: number; feeSol: number; latS: number } | { ok: false; why: string; feeSol: number };
+/**
+ * Dry run (PAPER_DRYRUN=0 turns it off): for every realistic paper trade the real order is built and simulated on the network.
+ * Nothing is signed or sent (see dry-run.ts). Results go to their own file and never change the paper variants.
+ */
+const DRY_FILE = "targets/paper-dryrun.csv";
+const DRY_HEADER = "time,wallet,label,mint,name,key,action,status,why,sol,tokensRaw,feeSol,rentSol,route,tries,solUsd,paperPx,dryPx,pnlUsd";
+type DryRow = Record<string, string>;
+const dryRows = (): DryRow[] => {
+  if (!existsSync(DRY_FILE)) return [];
+  const [h, ...l] = readFileSync(DRY_FILE, "utf8").split("\n"), cols = (h ?? "").split(",");
+  return l.filter(Boolean).map((x) => { const c = x.split(","); return Object.fromEntries(cols.map((k, i) => [k, c[i] ?? ""])); });
+};
+const dryWrite = (r: Record<string, string | number | bigint>) => {
+  try {
+    if (!existsSync(DRY_FILE)) appendFileSync(DRY_FILE, DRY_HEADER + "\n");
+    appendFileSync(DRY_FILE, DRY_HEADER.split(",").map((k) => String(r[k] ?? "").replace(/[,\r\n]/g, " ")).join(",") + "\n");
+  } catch (e) { console.log(`[uji kering] gagal disimpan: ${(e as Error).message}`); }
+};
 const holderTierTxt = HOLDER_TIERS.map(([min, sec]) => `+${Math.round(sec / 60)} mnt jika holder ${min === HOLDER_MIN + 1 ? `> ${HOLDER_MIN}` : `≥ ${min}`}`).reverse().join(" / ");
 /**
  * Live only: follow his buy only if he paid at least this much (USD, from SOL/USDC/USDT spent).
@@ -221,7 +239,7 @@ const clock = (ms: number) => new Date(ms).toLocaleTimeString("en-GB", { timeZon
 // ---------- combined profit goal: one goal for all targets, kept in a file so restarts and code updates do not reset it ----------
 const GOAL_FILE = "targets/paper-goal.json";
 const GOAL_USD = Number(process.env.PAPER_GOAL_USD ?? 50);
-interface Goal { goalUsd: number; since: string; ideal: number; n: number; wins: number; real: number; rN: number; cicil: number; cN: number; reachedIdeal: string | null; reachedReal: string | null; done?: Omit<Goal, "done">[] }
+interface Goal { goalUsd: number; since: string; ideal: number; n: number; wins: number; real: number; rN: number; cicil: number; cN: number; reachedIdeal: string | null; reachedReal: string | null; /** results already in the sums (variant:buy signature), newest last */ counted?: string[]; done?: Omit<Goal, "done" | "counted">[] }
 const newGoal = (): Goal => ({ goalUsd: GOAL_USD, since: new Date().toISOString(), ideal: 0, n: 0, wins: 0, real: 0, rN: 0, cicil: 0, cN: 0, reachedIdeal: null, reachedReal: null });
 const loadGoal = (): Goal => {
   try { if (existsSync(GOAL_FILE)) return { ...newGoal(), ...(JSON.parse(readFileSync(GOAL_FILE, "utf8")) as Partial<Goal>) }; }
@@ -236,6 +254,9 @@ const goalPct = (v: number) => `${Math.max(0, (v / goal.goalUsd) * 100).toFixed(
 const goalLine = () => `🏆 Target $${goal.goalUsd}: ${goalBar(goal.ideal)} <b>${usdSigned(goal.ideal)}</b> (${goalPct(goal.ideal)}) · realistis ${usdSigned(goal.real)}`;
 /** Readable sell reason for Telegram (the CSV keeps the short code the ranking relies on). */
 const MANUAL_WHY = "jual manual (telegram)";
+const EMERGENCY_WHY = "berhenti darurat (telegram)";
+/** Open paper positions and the emergency-stop switch survive a restart. */
+const POSITIONS_FILE = "targets/paper-positions.json", CONTROL_FILE = "targets/paper-control.json";
 const whyTxt = (why: string) => {
   let m: RegExpMatchArray | null;
   const ext = why.startsWith("caller jual") && why.includes("perpanjangan") ? " · saat perpanjangan (berapa pun jumlahnya)" : "";
@@ -244,6 +265,8 @@ const whyTxt = (why: string) => {
   if (why === "caller sudah keluar") return "🏃 Caller sudah keluar duluan";
   if ((m = why.match(/^rencana \+(\d+) mnt \(holder (.+)\)$/))) return `⏰ Jual otomatis + perpanjangan ${m[1]} mnt (holder ${esc(m[2]!)})`;
   if (why === "rencana") return `⏰ Jual otomatis${EXIT_AT > 0 ? ` (${Math.round(EXIT_AT / 60)} mnt)` : ""}`;
+  if ((m = why.match(/^rencana \(terlambat (.+), trader mati\)$/))) return `⏰ Jual otomatis, terlambat ${m[1]} karena trader mati`;
+  if (why === EMERGENCY_WHY) return "🚨 Berhenti darurat lewat Telegram (/darurat)";
   if (why === MANUAL_WHY) return "🖐 Jual manual lewat Telegram (/sell)";
   return esc(why);
 };
@@ -574,14 +597,22 @@ async function backtest(maxTx: number) {
 // =================== LIVE (multi-target) ===================
 interface PaperPos { tokens: number; solIn: number; buyPx: number; buySp: number }
 /** "Cicil proporsional" variant: same ideal fills, but sells the same share of our position as the caller sells of his. */
-interface Cicil { total: number; left: number; solIn: number; out: number; sells: number; pending: number; done: boolean; logged: boolean; seen: Set<string>; steps: string[] }
-interface Live { /** ms: our paper buy, and the current planned sell time (for the Telegram clock lines) */ entryMs?: number; sellAt?: number; pos: number; peak: number; firstBuy: number; ourEntry: number | null; peakSinceEntry: number; paper: PaperPos | null; sellTimer: NodeJS.Timeout | null; closed: boolean; holdRecorded: boolean; extended: boolean; /** realistic-model buy (resolves after the network delay) */ real?: Promise<RealBuy>; cicil?: Cicil; /** his last buy of this token (unix s) */ lastBuy?: number; /** ideal PnL in USD once the ideal position is closed (for the cicil comparison) */ idealPnl?: number }
+interface Cicil { total: number; left: number; solIn: number; out: number; sells: number; pending: number; done: boolean; logged: boolean; seen: Set<string>; steps: string[]; /** what is recorded so far, and the sells still running (for a restart) */ snap: CicilSnap; todo: CicilTodo[] }
+interface Live { /** ms: our paper buy, and the current planned sell time (for the Telegram clock lines) */ entryMs?: number; sellAt?: number; pos: number; peak: number; firstBuy: number; ourEntry: number | null; peakSinceEntry: number; paper: PaperPos | null; sellTimer: NodeJS.Timeout | null; closed: boolean; holdRecorded: boolean; extended: boolean; /** realistic-model buy (resolves after the network delay) */ real?: Promise<RealBuy>; cicil?: Cicil; /** his last buy of this token (unix s) */ lastBuy?: number; /** ideal PnL in USD once the ideal position is closed (for the cicil comparison) */ idealPnl?: number;
+  /** For a restart: his buy that opened the position, his txs already counted in pos, why we are selling / why extended, and what the realistic model recorded. */
+  buySig?: string; applied: Set<string>; sellWhy?: string; extWhy?: string; realRes?: RealBuy; realDone?: boolean; restored?: boolean }
 interface Target {
   w: string; tag: string; label: string; file: string;
   history: number[]; sizes: number[]; minUsd: number;
   state: Map<string, Live>; txs: TxFetcher<RpcTransaction>; lastSig: string | undefined;
   /** mint -> time (unix s) of his latest sell we saw: a buy read later but made before it is not followed */
   soldAt: Map<string, number>;
+  /** History learned: only then are his buys followed. Until then trades of unknown tokens wait in backlog. */
+  ready: boolean; backlog: Trade[];
+  /** txs read while learning: already part of the state */
+  boot: Set<string>;
+  /** Not in the target list any more: only its open positions are finished. */
+  drain: boolean;
   realized: number; n: number; wins: number;
   /** realistic model: its CSV and running totals */
   rfile: string; rRealized: number; rN: number; rWins: number;
@@ -659,14 +690,12 @@ function dailyRanking(list: { w: string; label: string }[], day: string, v: Vari
   return { text: [head, ...lines.map((l) => l.t), foot].join("\n"), html: [`🏆 <b>${head}</b>`, ...lines.map((l) => l.h), `<i>${esc(foot)}</i>`].join("\n") };
 }
 
-async function initTarget(w: string, label: string, sp0: number): Promise<Target> {
+async function makeTarget(w: string, label: string, drain = false): Promise<Target> {
   const tag = `${w.slice(0, 4)}-${w.slice(-4)}`;
-  console.log(`\n[${label}] ${w}\n   belajar dari riwayat (600 tx)…`);
-  const boot = episodes(await walletTrades(600, w));
   const T: Target = {
     w, tag, label,
     file: liveFile(w),
-    history: boot.filter((e) => e.exit !== null).sort((a, b) => a.exit! - b.exit!).map((e) => e.exit! - e.firstBuy),
+    history: [], ready: false, backlog: [], boot: new Set(), drain,
     sizes: [], minUsd: MIN_FIXED ?? 50,
     state: new Map(), soldAt: new Map(), lastSig: undefined,
     txs: new TxFetcher((sig) => { useRpc(`tx-${label}`); return provider.getTransaction(sig); }, {
@@ -677,32 +706,33 @@ async function initTarget(w: string, label: string, sp0: number): Promise<Target
     rfile: liveFile(w, "real"), rRealized: 0, rN: 0, rWins: 0,
     cfile: liveFile(w, "cicil"), cRealized: 0, cN: 0, cWins: 0,
   };
+  if (!existsSync(T.file)) appendFileSync(T.file, LIVE_HEADER + "\n");
+  if (!existsSync(T.rfile)) appendFileSync(T.rfile, LIVE_HEADER + "\n");
+  if (!existsSync(T.cfile)) appendFileSync(T.cfile, LIVE_HEADER + "\n");
+  // Taken before the history is read: everything after it reaches the poll, so no trade falls in between.
+  const first = await provider.getSignatures(w, { limit: 1 });
+  T.lastSig = first[0]?.signature;
+  return T;
+}
+/** Learns his history (about 2 minutes). Tokens we hold from before a restart keep their live state. */
+async function learnTarget(T: Target, sp0: number) {
+  console.log(`\n[${T.label}] ${T.w}\n   belajar dari riwayat (600 tx)…`);
+  const trades = await walletTrades(600, T.w);
+  for (const t of trades) T.boot.add(t.sig);
+  const boot = episodes(trades);
+  T.history.unshift(...boot.filter((e) => e.exit !== null && !T.state.has(e.mint)).sort((a, b) => a.exit! - b.exit!).map((e) => e.exit! - e.firstBuy));
   for (const ep of boot) {
     const f = ep.trades[0];
     if (f && f.pre === 0) T.sizes.push(Math.max(0, -f.stable) + Math.max(0, -f.sol) * sp0);
     // tokens already in his history are not "new": a later buy there must not trigger a paper buy
     let pos = 0, peak = 0, lastBuy = 0;
     for (const tr of ep.trades) { pos += tr.v; peak = Math.max(peak, pos); if (tr.v > 0) lastBuy = Math.max(lastBuy, tr.t); }
-    T.state.set(ep.mint, { pos, peak, firstBuy: ep.firstBuy, ourEntry: null, peakSinceEntry: 0, paper: null, sellTimer: null, closed: true, holdRecorded: true, extended: false, lastBuy });
+    if (T.state.has(ep.mint)) continue;
+    T.state.set(ep.mint, { applied: new Set(), pos, peak, firstBuy: ep.firstBuy, ourEntry: null, peakSinceEntry: 0, paper: null, sellTimer: null, closed: true, holdRecorded: true, extended: false, lastBuy });
   }
   updateMin(T);
   const real = T.sizes.filter((x) => x >= 5);
   console.log(`   ${T.history.length} hold · median ${fmtDur(median(T.history.slice(-20)))} · minimal beli $${T.minUsd.toFixed(0)} ${MIN_FIXED !== null ? "(tetap)" : `(otomatis ${Math.round(MIN_AUTO_PCT * 100)}% dari median $${median(real).toFixed(0)}, ${real.length} token)`}`);
-  if (!existsSync(T.file)) appendFileSync(T.file, LIVE_HEADER + "\n");
-  if (!existsSync(T.rfile)) appendFileSync(T.rfile, LIVE_HEADER + "\n");
-  if (!existsSync(T.cfile)) appendFileSync(T.cfile, LIVE_HEADER + "\n");
-  else { // migrate an older file without the nama column
-    const lines = readFileSync(T.file, "utf8").split(/\r?\n/).filter(Boolean);
-    if (lines[0] !== LIVE_HEADER && !lines[0]!.includes(",nama,")) {
-      const rowsOld = lines.slice(1).map((l) => l.split(","));
-      for (const r of rowsOld) if (r[1]) await tokenName(r[1]);
-      writeFileSync(T.file, [LIVE_HEADER, ...rowsOld.map((r) => [r[0], r[1], names.get(r[1] ?? "") ?? "", ...r.slice(2)].join(","))].join("\n") + "\n");
-    }
-  }
-  const first = await provider.getSignatures(w, { limit: 1 });
-  T.lastSig = first[0]?.signature;
-  if (T.lastSig) T.txs.markDone(T.lastSig);
-  return T;
 }
 function updateMin(T: Target) {
   if (MIN_FIXED !== null) return;
@@ -714,8 +744,12 @@ async function live(minutes: number) {
   const sp0 = await solUsd();
   const list = liveTargets();
   console.log(`PAPER LIVE · ${list.length} target\n${rules}\n${realRules}\nCICIL: dicatat berdampingan · tiap caller jual X% posisinya, kita jual X% sisa kita (≥ 90% = semua) · sisa dijual saat jual otomatis (240 dtk + holder)\nSOL = $${sp0.toFixed(2)}${tg ? " · alert Telegram aktif" : ""}\naturan: token yang pernah dia beli diikuti lagi hanya jika dia tidak membelinya dalam ${+(REBUY_SEC / 3600).toFixed(2)} jam terakhir (dan kita tidak sedang pegang / membelinya < ${+(REBUY_SEC / 3600).toFixed(2)} jam lalu, termasuk lewat target lain)`);
+  const startedMs = Date.now();
+  const saved = loadPositions(POSITIONS_FILE), control = loadControl(CONTROL_FILE);
   const targets: Target[] = [];
-  for (const x of list) targets.push(await initTarget(x.w, x.label, sp0));
+  for (const x of list) targets.push(await makeTarget(x.w, x.label));
+  for (const p of saved.positions) if (!targets.some((T) => T.w === p.wallet)) targets.push(await makeTarget(p.wallet, p.label, true));
+  const followed = () => targets.filter((T) => !T.drain);
   const byWallet = new Map(targets.map((T) => [T.w, T]));
   /** mint -> label of the target whose buy we followed (one paper position per token across all targets) */
   const owned = new Map<string, { label: string; at: number }>();
@@ -723,6 +757,13 @@ async function live(minutes: number) {
   const busy = (s: Live | undefined) => !!s && (s.paper ? !s.closed || (!!s.cicil && !s.cicil.done) : !s.closed && Date.now() / 1000 - s.firstBuy < 60);
   /** A token he already has a state for is a new signal again once his last buy is REBUY_SEC old and we hold nothing. */
   const canReopen = (s: Live, ts: number) => !busy(s) && ts - (s.lastBuy ?? s.firstBuy) >= REBUY_SEC;
+  /** Every open position, as far as it is recorded in the goal and the CSVs. Written after each change. */
+  const restoring = new Set(saved.positions);
+  const persist = () => {
+    const out: SavedPosition[] = [...restoring];
+    for (const T of targets) for (const [mint, st] of T.state) if (st.paper) { const p = toSaved(T.w, T.label, mint, names.get(mint) ?? "", st, lastPx.get(mint) ?? null); if (p) out.push(p); }
+    try { savePositions(POSITIONS_FILE, out); } catch (e) { console.log(`[peringatan] posisi gagal disimpan: ${(e as Error).message}`); }
+  };
   let realized = 0, n = 0, wins = 0;
   let rRealized = 0, rN = 0, rWins = 0;
   let cRealized = 0, cN = 0, cWins = 0;
@@ -739,6 +780,18 @@ async function live(minutes: number) {
     };
     hit("reachedIdeal", goal.ideal, "ideal"); hit("reachedReal", goal.real, "realistis");
     try { saveGoal(); } catch (e) { console.log(`[target] gagal simpan: ${(e as Error).message}`); }
+  };
+
+  /**
+   * Books one closed trade: goal first (the sum and the mark that it is in there are one atomic write), then the CSV row.
+   * If the process died in between, the sell is done again after the restart; the mark and the CSV check keep it from counting twice.
+   */
+  const book = (v: "ideal" | "real" | "cicil", file: string, st: Live, mint: string, pnl: number, row: () => void) => {
+    const k = `${v}:${st.buySig ?? st.entryMs}:${mint}`;
+    goal.counted ??= [];
+    if (!goal.counted.includes(k)) { goal.counted.push(k); goal.counted.splice(0, goal.counted.length - 120); goalAdd(v, pnl); }
+    const there = st.restored && readFileSync(file, "utf8").split("\n").some((l) => { const c = l.split(","); return c[1] === mint && c.slice(2).includes("SELL") && Date.parse(c[0] ?? "") >= (st.entryMs ?? 0); });
+    if (!there) row();
   };
 
   const say = (text: string, html?: string) => { console.log(text); tg?.broadcast(html ?? text); };
@@ -758,6 +811,56 @@ async function live(minutes: number) {
    */
   const evPx = new Map<string, { px: number; at: number }>();
   const freshHint = (mint: string) => { const h = evPx.get(mint); return h && Date.now() - h.at < 3000 ? h.px : null; };
+  // ---- dry run: the same decisions as the realistic variant, with the real order simulated on the network ----
+  const dry = process.env.PAPER_DRYRUN === "0" ? null : new DryRunner({
+    rpc: async <R,>(method: string, params: unknown[]): Promise<R> => { // own calls: must not wait in the shared queue
+      useRpc("uji-kering");
+      const ask = () => fetch(process.env.SOLANA_RPC_URL || "https://api.mainnet-beta.solana.com", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), signal: AbortSignal.timeout(6000) });
+      let r = await ask();
+      for (let i = 1; r.status === 429 && i <= 3; i++) { await r.body?.cancel(); await sleep(400 * i); r = await ask(); }
+      const j = (await r.json().catch(() => ({}))) as { result?: R; error?: { message: string } };
+      if (j.error || j.result === undefined) throw new Error(`RPC ${method}: ${j.error?.message ?? r.status}`);
+      return j.result;
+    },
+    slippageBps: Math.round(REAL.slipTol * 1e4), priorityLamports: Math.round(REAL.prio * 1e9), landBuyMs: REAL.latBuy, landSellMs: REAL.latSell, maxSellTries: REAL.maxSellTries,
+  });
+  const dryBuys = new Map<string, Promise<DryResult>>(); // by the caller's buy signature
+  const dryBase = (T: Target, mint: string, key: string) => ({ time: new Date().toISOString(), wallet: T.w, label: T.label, mint, name: names.get(mint) ?? "", key });
+  const dryPxOf = (sol: number, tokensRaw: bigint, decimals: number) => sol / (Number(tokensRaw) / 10 ** decimals);
+  const dryBuy = (T: Target, mint: string, key: string, solIn: number, sp: number, paperPx: number) => {
+    if (!dry) return;
+    dryBuys.set(key, dry.buy(mint, solIn).then((r) => {
+      const ok = r.status === "ok";
+      dryWrite({ ...dryBase(T, mint, key), action: "BUY", status: r.status, why: ok ? "" : r.why, sol: solIn, tokensRaw: ok ? r.tokensRaw : "", feeSol: r.feeSol, rentSol: ok ? r.rentSol : "", route: ok ? r.route : "", tries: r.tries, solUsd: sp, paperPx, dryPx: ok ? dryPxOf(solIn, r.tokensRaw, r.decimals) : "", pnlUsd: "" });
+      console.log(`${pre(T)} uji kering beli ${label(mint)}: ${ok ? `LOLOS lewat ${r.route} · order disusun ${r.buildMs} ms` : `${r.status === "fail" ? "GAGAL" : "tidak teruji"} (${r.why})`}`);
+      return r;
+    }));
+  };
+  const drySells = new Set<string>();
+  /** Simulates the sell of what the simulated buy received. Also works for a buy made before a restart (read from the file). */
+  const drySell = async (T: Target, mint: string, key: string, sp: number, paperPx: number): Promise<{ text: string; html: string } | null> => {
+    if (!dry || !key || drySells.has(key)) return null;
+    drySells.add(key);
+    const mem = dryBuys.get(key); dryBuys.delete(key);
+    let b = mem ? await mem : null;
+    if (!b) {
+      const rows = dryRows().filter((r) => r["key"] === key), r = rows.find((x) => x["action"] === "BUY");
+      if (!r || rows.some((x) => x["action"] === "SELL")) return null;
+      b = r["status"] === "ok"
+        ? { status: "ok", tokensRaw: BigInt(r["tokensRaw"]!), decimals: 6, sol: Number(r["sol"]), feeSol: Number(r["feeSol"]), rentSol: Number(r["rentSol"]), route: r["route"]!, buildMs: 0, tries: 1 }
+        : { status: r["status"] as "fail" | "untested", why: r["why"]!, feeSol: Number(r["feeSol"]), tries: 1 };
+    }
+    const row = (x: Record<string, string | number | bigint>) => dryWrite({ ...dryBase(T, mint, key), action: "SELL", solUsd: sp, paperPx, ...x });
+    const out = (txt: string) => ({ text: `uji kering: ${txt}`, html: `🧾 <b>Uji kering:</b> ${esc(txt)}` });
+    if (b.status === "untested") { row({ status: "untested", why: `beli: ${b.why}` }); return out(`tidak teruji (${b.why})`); }
+    if (b.status !== "ok") { const pnl = -b.feeSol * sp; row({ status: "nobuy", why: b.why, feeSol: b.feeSol, pnlUsd: pnl }); return out(`beli GAGAL (${b.why}) · PnL ${usdSigned(pnl)}`); }
+    const s = await dry.sell(mint, b.tokensRaw);
+    if (s.status === "untested") { row({ status: "untested", why: `jual: ${s.why}` }); return out(`beli lolos, jual tidak teruji (${s.why})`); }
+    const solOut = s.status === "ok" ? s.sol : 0; // a position that cannot be sold counts as a full loss
+    const pnl = (solOut - b.sol - b.feeSol - s.feeSol) * sp;
+    row({ status: s.status, why: s.status === "ok" ? "" : s.why, sol: solOut, tokensRaw: b.tokensRaw, feeSol: s.feeSol, route: s.status === "ok" ? s.route : "", tries: s.tries, dryPx: s.status === "ok" ? dryPxOf(solOut, s.tokensRaw, s.decimals) : "", pnlUsd: pnl });
+    return out(s.status === "ok" ? `beli & jual lolos${s.tries > 1 ? ` (jual ${s.tries}x coba)` : ""} · PnL ${usdSigned(pnl)}` : `beli lolos, jual GAGAL (${s.why}) · dihitung rugi penuh ${usdSigned(pnl)}`);
+  };
   /** Realistic buy: lands after the network delay, may fail or be rejected by the slippage limit. */
   const realEntry = async (T: Target, mint: string, decPx: number, sp: number): Promise<RealBuy> => {
     const t0 = Date.now();
@@ -778,13 +881,13 @@ async function live(minutes: number) {
   /** Realistic sell: re-sent until it lands (failed attempts still pay the fee); returns console text + Telegram lines. */
   const realExit = async (T: Target, st: Live, mint: string, why: string, idealPx: number, sp: number) => {
     const rb = st.real ? await st.real : null;
+    if (st.realDone) return { text: "realistis: sudah dicatat", html: "🧪 <b>Realistis:</b> sudah dicatat" };
     if (!rb) return { text: "realistis: -", html: "🧪 <b>Realistis:</b> –" };
-    const tally = (pnl: number) => { T.rRealized += pnl; T.rN++; if (pnl > 0) T.rWins++; rRealized += pnl; rN++; if (pnl > 0) rWins++; goalAdd("real", pnl); };
+    const tally = (pnl: number, row: () => void) => { T.rRealized += pnl; T.rN++; if (pnl > 0) T.rWins++; rRealized += pnl; rN++; if (pnl > 0) rWins++; book("real", T.rfile, st, mint, pnl, row); st.realDone = true; persist(); };
     const totals = () => `🧪 [${esc(T.label)}] realistis: <b>${usdSigned(T.rRealized)}</b> (${T.rWins}/${T.rN}) · semua: <b>${usdSigned(rRealized)}</b> (${rWins}/${rN})`;
     if (!rb.ok) { // the buy never went through: only the fee is lost
       const pnl = -rb.feeSol * sp;
-      tally(pnl);
-      rlog(T, mint, "SELL", `beli gagal: ${rb.why}`, 0, 0, 0, pnl);
+      tally(pnl, () => rlog(T, mint, "SELL", `beli gagal: ${rb.why}`, 0, 0, 0, pnl));
       return { text: `realistis: beli gagal (${rb.why}) ${usdSigned(pnl)}`, html: `🧪 <b>Realistis:</b> beli GAGAL (${esc(rb.why)}) · rugi fee ${usdSigned(pnl)}\n${totals()}` };
     }
     const t0 = Date.now();
@@ -802,8 +905,7 @@ async function live(minutes: number) {
     const mev = Math.random() * REAL.mev;
     const solOut = rb.tokens * px * (1 - FEE - REAL.impact - mev);
     const pnl = (solOut - rb.solIn - rb.feeSol - fees) * sp;
-    tally(pnl);
-    rlog(T, mint, "SELL", `${why} · kirim ${tries}x`, px, solOut, solOut * sp, pnl);
+    tally(pnl, () => rlog(T, mint, "SELL", `${why} · kirim ${tries}x`, px, solOut, solOut * sp, pnl));
     const lateS = ((Date.now() - t0) / 1000).toFixed(1), feeUsd = (rb.feeSol + fees) * sp, chg = (px / rb.px - 1) * 100;
     return {
       text: `realistis: ${pctSigned(chg)} PnL ${usdSigned(pnl)} (beli telat ${rb.latS.toFixed(1)}s, jual telat ${lateS}s, ${tries}x kirim, fee $${feeUsd.toFixed(2)})`,
@@ -833,8 +935,11 @@ async function live(minutes: number) {
         `${tgHead("✂️", T.label, "CALLER JUAL SEBAGIAN")}\n${tgTokShort(mint)}\n📤 Dia jual <b>${Math.round(frIn * 100)}%</b> posisinya · 🕐 ${clock(Date.now())} ${TZ_LBL}\n• Ideal: ${esc(idealTxt)}\n• Cicil: jual ${Math.round(fr * 100)}% sisa → sisa ${Math.round(((c.left - c.left * fr) / c.total) * 100)}%`);
     }
     const amt = fr === 1 ? c.left : c.left * fr, shareOfStart = amt / c.total;
+    const todo: CicilTodo = { fr, key, why };
+    c.todo.push(todo);
     c.left -= amt; c.sells++; c.pending++;
     if (fr === 1) c.done = true;
+    persist();
     const p = await priceOrLast(mint, 20_000);
     const sp = (await withTimeout(solUsd(), 6000)) ?? sp0;
     let px = p?.price ?? st.paper.buyPx, src = p?.src ?? "harga beli (tidak ada harga)";
@@ -847,12 +952,14 @@ async function live(minutes: number) {
     clog(T, mint, "SEBAGIAN", `${why} (${Math.round(fr * 100)}% sisa)`, px, solOut, solOut * sp, "");
     console.log(`${pre(T)} CICIL ${label(mint)}: jual ${Math.round(fr * 100)}% sisa (${Math.round(shareOfStart * 100)}% posisi awal) · ${why} · ${pctSigned(chg)} [${src}] · sisa ${Math.round((c.left / c.total) * 100)}%`);
     c.pending--;
-    if (!c.done || c.pending > 0 || c.logged) return;
-    c.logged = true;
+    if (c.pending === 0) { c.snap = { left: c.left, out: c.out, sells: c.sells, steps: [...c.steps], seen: [...c.seen] }; if (!c.done) c.todo = []; }
+    if (!c.done || c.pending > 0 || c.logged) { persist(); return; }
+    c.logged = true; c.todo = [];
     const net = c.out - c.solIn - (1 + c.sells) * TX_COST, pnl = net * sp;
-    T.cRealized += pnl; T.cN++; if (pnl > 0) T.cWins++; goalAdd("cicil", pnl);
+    T.cRealized += pnl; T.cN++; if (pnl > 0) T.cWins++;
     cRealized += pnl; cN++; if (pnl > 0) cWins++;
-    clog(T, mint, "SELL", `${why} · cicil ${c.sells}x`, px, c.out, c.out * sp, pnl);
+    book("cicil", T.cfile, st, mint, pnl, () => clog(T, mint, "SELL", `${why} · cicil ${c.sells}x`, px, c.out, c.out * sp, pnl));
+    persist();
     const vsIdeal = st.idealPnl !== undefined ? ` · ideal ${usdSigned(st.idealPnl)} → selisih ${usdSigned(pnl - st.idealPnl)}` : "";
     say(`${pre(T)} CICIL SELESAI ${label(mint)}: ${c.sells}x jual (${c.steps.join(", ")}) · PnL ${usdSigned(pnl)}${vsIdeal} · cicil [${T.label}] ${usdSigned(T.cRealized)} (${T.cWins}/${T.cN}) · semua ${usdSigned(cRealized)} (${cWins}/${cN})`,
       [
@@ -866,7 +973,8 @@ async function live(minutes: number) {
   const paperSell = async (T: Target, mint: string, why: string) => {
     const st = T.state.get(mint);
     if (!st?.paper || st.closed) return;
-    st.closed = true;
+    st.closed = true; st.sellWhy = why;
+    persist();
     if (st.sellTimer && (!st.cicil || st.cicil.done)) clearTimeout(st.sellTimer); // the planned sell still closes the cicil variant
     const p = await priceOrLast(mint, 20_000); // never wait forever: the position must always be closed and recorded
     const sp = (await withTimeout(solUsd(), 6000)) ?? sp0;
@@ -877,14 +985,16 @@ async function live(minutes: number) {
     const net = solOut - st.paper.solIn - 2 * TX_COST;
     realized += net * sp; n++; if (net > 0) wins++;
     T.realized += net * sp; T.n++; if (net > 0) T.wins++;
-    goalAdd("ideal", net * sp);
-    log(T, mint, "SELL", why, p.price, solOut, solOut * sp, net * sp);
+    book("ideal", T.file, st, mint, net * sp, () => log(T, mint, "SELL", why, p.price, solOut, solOut * sp, net * sp));
     st.idealPnl = net * sp;
+    persist();
+    const drying = drySell(T, mint, st.buySig ?? "", sp, p.price).catch((e) => { console.log(`[uji kering] ${(e as Error).message}`); return null; });
     const rr = await realExit(T, st, mint, why, p.price, sp);
+    const dr = await Promise.race([drying, sleep(8000).then(() => ({ text: "uji kering: masih diproses", html: "🧾 <b>Uji kering:</b> masih diproses, lihat /kering" }))]);
     const chg = ((p.price / st.paper.buyPx - 1) * 100).toFixed(1);
     const entry = fmtPx(mint, st.paper.buyPx, st.paper.buySp), exit = fmtPx(mint, p.price, sp);
     say(
-      `${pre(T)} PAPER SELL ${label(mint)} (${why}) entry ${entry} → out ${exit} [${p.src}] · ${chg}% · PnL ${(net * sp).toFixed(2)} USD · target ${T.realized.toFixed(2)} USD (${T.wins}/${T.n}) · total ${realized.toFixed(2)} USD (${wins}/${n} menang) || ${rr.text}`,
+      `${pre(T)} PAPER SELL ${label(mint)} (${why}) entry ${entry} → out ${exit} [${p.src}] · ${chg}% · PnL ${(net * sp).toFixed(2)} USD · target ${T.realized.toFixed(2)} USD (${T.wins}/${T.n}) · total ${realized.toFixed(2)} USD (${wins}/${n} menang) || ${rr.text}${dr ? ` || ${dr.text}` : ""}`,
       [
         tgHead(net > 0 ? "✅" : "🔻", T.label, `PAPER SELL · ${net > 0 ? "UNTUNG" : "RUGI"}`),
         tgTok(mint),
@@ -896,19 +1006,44 @@ async function live(minutes: number) {
         `🕐 Masuk <b>${st.entryMs ? clock(st.entryMs) : "?"}</b> → Keluar <b>${clock(Date.now())}</b> ${TZ_LBL} · ⏱ ${holdTxt(st.entryMs ? (Date.now() - st.entryMs) / 1000 : 0)}`,
         "",
         `🎯 [${esc(T.label)}]: <b>${usdSigned(T.realized)}</b> (${T.wins}/${T.n} menang)`,
-        `🧮 Semua target (sesi ini): <b>${usdSigned(realized)}</b> (${wins}/${n} menang)`,
+        `🧮 Semua target (sejak trader menyala): <b>${usdSigned(realized)}</b> (${wins}/${n} menang)`,
         goalLine(),
         "",
         rr.html,
+        ...(dr ? [dr.html] : []),
         tgLinks(mint),
       ].join("\n"),
     );
   };
 
+  const sellAll = (T: Target, mint: string, why: string) => { void paperSell(T, mint, why); void cicilSell(T, mint, 1, null, why); };
+  /** The planned sell; with enough holders it is put off once. */
+  const planned = async (T: Target, mint: string, s: Live) => {
+    const cicilOpen = () => !!s.cicil && !s.cicil.done;
+    if (s.closed && !cicilOpen()) return;
+    if (HOLDER_EXTRA > 0 && !s.extended) {
+      const h = await holderCount(mint);
+      const tier = h !== null ? holderExtra(h) : null;
+      if (h !== null && tier && (!s.closed || cicilOpen())) {
+        s.extended = true;
+        const [min, sec] = tier, cond = min === HOLDER_MIN + 1 ? `> ${HOLDER_MIN}` : `≥ ${min}`, mnt = Math.round(sec / 60);
+        const only = s.closed ? " (sisa cicil)" : "";
+        s.sellAt = Date.now() + sec * 1000;
+        s.extWhy = `rencana +${mnt} mnt (holder ${cond})`;
+        persist();
+        say(`${pre(T)} PAPER HOLD${only} ${label(mint)}: ${h} holder (${cond}) → jual ditunda ${mnt} mnt (jam ${clock(s.sellAt)} ${TZ_LBL})`,
+          `${tgHead("⏳", T.label, `PAPER HOLD${only}`)}\n${tgTokShort(mint)}\n👥 <b>${h}</b> holder (${esc(cond)}) → jual ditunda <b>${mnt} menit</b>\n🕐 Masuk ${s.entryMs ? clock(s.entryMs) : "?"} · ⏰ jual otomatis jam <b>${clock(s.sellAt)}</b> ${TZ_LBL}\n🏃 Selama perpanjangan: caller jual berapa pun → kita ikut jual semua`);
+        s.sellTimer = setTimeout(() => void planned(T, mint, s), sec * 1000);
+        return;
+      }
+    }
+    sellAll(T, mint, s.extWhy ?? "rencana");
+  };
+
   /** First buy of a token by target T: filter, announce, schedule the paper buy and the planned sell. */
   const startNew = (T: Target, t0: Trade, lagTxt: string, prev?: Live): Live => {
     let t = t0;
-    const st: Live = { pos: prev?.pos ?? 0, peak: Math.max(0, prev?.pos ?? 0), firstBuy: t.t, ourEntry: null, peakSinceEntry: 0, paper: null, sellTimer: null, closed: false, holdRecorded: false, extended: false, lastBuy: t.t };
+    const st: Live = { buySig: t.sig, applied: new Set(), pos: prev?.pos ?? 0, peak: Math.max(0, prev?.pos ?? 0), firstBuy: t.t, ourEntry: null, peakSinceEntry: 0, paper: null, sellTimer: null, closed: false, holdRecorded: false, extended: false, lastBuy: t.t };
     const prevBuy = prev ? prev.lastBuy ?? prev.firstBuy : null, info: { note?: string } = {};
     const lateS = Date.now() / 1000 - t.t;
     const lateSkip = (T.soldAt.get(t.mint) ?? 0) >= t.t ? "dia sudah jual token ini sebelum belinya terbaca"
@@ -952,6 +1087,7 @@ async function live(minutes: number) {
           `${tgHead("🔁", T.label, same ? "SUDAH DIBELI" : "SINYAL GANDA")}\n${tgTok(tm)}\n${paidHtml}\n${same ? "" : "⚡ Lebih dari 1 target membeli token ini\n"}✋ Sudah dibeli lewat <b>[${esc(other)}]</b> ${esc(fmtDur(Date.now() / 1000 - own.at))} lalu → tidak beli lagi\n${tgLinks(tm)}`);
         return;
       }
+      if (control.stopped) { console.log(`${at} ${pre(T)} caller beli ${nmTxt}${tm} ${sol0} → tidak dibeli: trader sedang dihentikan (/lanjut untuk mulai lagi)`); return; }
       if (info.note) lagTxt += ` · ${info.note}`;
       if (pl.status !== "trade") {
         say(`${at} ${pre(T)} CALLER BELI TOKEN BARU ${nmTxt}${tm} ${sol0}${lagTxt} → ${msg}`);
@@ -978,14 +1114,17 @@ async function live(minutes: number) {
         const hb = freshHint(mint);
         if (hb !== null && hb > p.price) { p.price = hb; p.src += "+event"; }
         if (gone()) { say(`${pre(T)} PAPER BUY ${label(mint)} dibatalkan: caller sudah jual sebelum kita beli`, cancelHtml()); return; }
+        if (control.stopped) { say(`${pre(T)} PAPER BUY ${label(mint)} dibatalkan: trader dihentikan`, `${tgHead("⛔", T.label, "PAPER BUY BATAL")}\n${tgTokShort(mint)}\nTrader dihentikan`); return; }
         const solIn = USD / sp;
         s.paper = { tokens: (solIn * (1 - FEE - SLIP)) / p.price, solIn, buyPx: p.price, buySp: sp };
-        s.real = realEntry(T, mint, p.price, sp);
-        s.cicil = { total: s.paper.tokens, left: s.paper.tokens, solIn, out: 0, sells: 0, pending: 0, done: false, logged: false, seen: new Set(), steps: [] };
+        dryBuy(T, mint, s.buySig ?? "", solIn, sp, p.price);
+        s.real = realEntry(T, mint, p.price, sp).then((r) => { s.realRes = r; persist(); return r; });
+        s.cicil = { total: s.paper.tokens, left: s.paper.tokens, solIn, out: 0, sells: 0, pending: 0, done: false, logged: false, seen: new Set(), steps: [], snap: { left: s.paper.tokens, out: 0, sells: 0, steps: [], seen: [] }, todo: [] };
         s.ourEntry = Math.floor(Date.now() / 1000); s.peakSinceEntry = s.pos; s.entryMs = Date.now();
         const sellIn = Math.max(0, (s.firstBuy + pl.sellOffset) * 1000 - Date.now());
         s.sellAt = Date.now() + sellIn;
         log(T, mint, "BUY", `+${DELAY}s`, p.price, solIn, USD, "");
+        persist();
         const h0 = await holderCount(mint);
         const hTxt = h0 !== null ? `${h0} holder` : "holder ?";
         const rb = await s.real;
@@ -1005,28 +1144,8 @@ async function live(minutes: number) {
             `⏰ Jual otomatis jam <b>${clock(s.sellAt)}</b> (${Math.round(sellIn / 1000)} dtk lagi) atau saat caller jual`,
             ...(HOLDER_EXTRA > 0 ? [`<i>Perpanjangan: ${esc(holderTierTxt.replace(/ jika holder /g, " "))}</i>`] : []),
           ].join("\n"));
-        const sellAll = (why: string) => { void paperSell(T, mint, why); void cicilSell(T, mint, 1, null, why); };
-        const cicilOpen = () => !!s.cicil && !s.cicil.done;
-        const planned = async () => {
-          if (s.closed && !cicilOpen()) return;
-          if (HOLDER_EXTRA > 0 && !s.extended) {
-            const h = await holderCount(mint);
-            const tier = h !== null ? holderExtra(h) : null;
-            if (h !== null && tier && (!s.closed || cicilOpen())) {
-              s.extended = true;
-              const [min, sec] = tier, cond = min === HOLDER_MIN + 1 ? `> ${HOLDER_MIN}` : `≥ ${min}`, mnt = Math.round(sec / 60);
-              const only = s.closed ? " (sisa cicil)" : "";
-              s.sellAt = Date.now() + sec * 1000;
-              say(`${pre(T)} PAPER HOLD${only} ${label(mint)}: ${h} holder (${cond}) → jual ditunda ${mnt} mnt (jam ${clock(s.sellAt)} ${TZ_LBL})`,
-                `${tgHead("⏳", T.label, `PAPER HOLD${only}`)}\n${tgTokShort(mint)}\n👥 <b>${h}</b> holder (${esc(cond)}) → jual ditunda <b>${mnt} menit</b>\n🕐 Masuk ${s.entryMs ? clock(s.entryMs) : "?"} · ⏰ jual otomatis jam <b>${clock(s.sellAt)}</b> ${TZ_LBL}\n🏃 Selama perpanjangan: caller jual berapa pun → kita ikut jual semua`);
-              s.sellTimer = setTimeout(() => sellAll(`rencana +${mnt} mnt (holder ${cond})`), sec * 1000);
-              return;
-            }
-          }
-          sellAll("rencana");
-        };
-        s.sellTimer = setTimeout(() => void planned(), sellIn);
-        if (s.pos <= s.peakSinceEntry * 0.1 && s.peakSinceEntry > 0) sellAll("caller sudah keluar");
+        s.sellTimer = setTimeout(() => void planned(T, mint, s), Math.max(0, (s.sellAt ?? 0) - Date.now()));
+        if (s.pos <= s.peakSinceEntry * 0.1 && s.peakSinceEntry > 0) sellAll(T, mint, "caller sudah keluar");
       }, Math.max(0, (t.t + DELAY) * 1000 - Date.now()));
     })();
     return st;
@@ -1035,17 +1154,21 @@ async function live(minutes: number) {
   /** Confirmed path: a parsed trade of target T (position tracking + fallback for non-Pump.fun buys). */
   const onTrade = (T: Target, t: Trade) => {
     let st = T.state.get(t.mint);
+    if (st?.applied.has(t.sig) || (T.boot.has(t.sig) && !st?.restored)) return; // already counted
     if (t.v < 0) T.soldAt.set(t.mint, Math.max(T.soldAt.get(t.mint) ?? 0, t.t));
-    if (t.v > 0 && (!st || canReopen(st, t.t))) st = startNew(T, t, ` (via confirmed, ${Math.max(0, Date.now() / 1000 - t.t).toFixed(1)}s setelah tx dia)`, st);
+    if (!T.ready && !st) { if (!T.drain) T.backlog.push(t); return; } // his history is not read yet
+    if (t.v > 0 && T.ready && (!st || canReopen(st, t.t))) st = startNew(T, t, ` (via confirmed, ${Math.max(0, Date.now() / 1000 - t.t).toFixed(1)}s setelah tx dia)`, st);
     else if (st && t.v > 0) st.lastBuy = Math.max(st.lastBuy ?? 0, t.t);
     if (!st) return; // a sell of a token bought before we started
-    st.pos += t.v; st.peak = Math.max(st.peak, st.pos);
+    st.pos += t.v; st.peak = Math.max(st.peak, st.pos); st.applied.add(t.sig);
     if (st.ourEntry !== null) {
+      const sold = st.restored && t.t * 1000 < startedMs ? "caller jual (saat trader mati)" : "caller jual";
       st.peakSinceEntry = Math.max(st.peakSinceEntry, st.pos - Math.min(0, t.v));
       const prev = st.pos - t.v;
-      if (EXIT_AT > 0 && t.v < 0 && prev > 0) void cicilSell(T, t.mint, -t.v / prev, t.sig, "caller jual"); // every sell, even small ones
-      if (EXIT_AT > 0 && t.v < 0 && prev > 0 && (-t.v >= prev * 0.1 || st.extended)) void paperSell(T, t.mint, -t.v < prev * 0.1 ? "caller jual (saat perpanjangan)" : "caller jual");
+      if (EXIT_AT > 0 && t.v < 0 && prev > 0) void cicilSell(T, t.mint, -t.v / prev, t.sig, sold); // every sell, even small ones
+      if (EXIT_AT > 0 && t.v < 0 && prev > 0 && (-t.v >= prev * 0.1 || st.extended)) void paperSell(T, t.mint, -t.v < prev * 0.1 ? "caller jual (saat perpanjangan)" : sold);
       else if (t.v < 0 && st.pos <= st.peakSinceEntry * 0.1) setTimeout(() => void paperSell(T, t.mint, "caller dump"), 1000);
+      if (isOpen(st)) persist();
     }
     if (t.v < 0 && st.pos <= st.peak * 0.01 && !st.holdRecorded) {
       st.holdRecorded = true; // the state is kept, so a re-entry into the same token is not treated as a new token
@@ -1071,13 +1194,54 @@ async function live(minutes: number) {
     if (tx) for (const t of tradesOf(tx, sig, T.w)) onTrade(T, t);
   };
 
+  /** Puts the positions from before the restart back: finishes sells that were running and sets the planned sells again. */
+  const restore = async (p: SavedPosition) => {
+    const T = byWallet.get(p.wallet)!;
+    if (!(await tokenName(p.mint)) && p.name) names.set(p.mint, p.name);
+    if (p.lastPx && !lastPx.has(p.mint)) lastPx.set(p.mint, p.lastPx);
+    const c = p.cicil, sn = c?.snap;
+    const st: Live = {
+      restored: true, buySig: p.buySig, applied: new Set(p.applied), pos: p.pos, peak: p.peak, peakSinceEntry: p.peakSinceEntry,
+      firstBuy: p.firstBuy, lastBuy: p.lastBuy, ourEntry: p.ourEntry, entryMs: p.entryMs, sellAt: p.sellAt, paper: p.paper, sellTimer: null,
+      closed: p.idealPnl !== null, holdRecorded: false, extended: p.extended, realDone: p.realDone,
+      realRes: p.real ?? { ok: false, why: "trader restart saat beli diproses", feeSol: REAL.prio + REAL.base },
+      ...(p.extWhy ? { extWhy: p.extWhy } : {}), ...(p.idealPnl !== null ? { idealPnl: p.idealPnl } : {}),
+      ...(c && sn ? { cicil: { total: c.total, solIn: c.solIn, left: sn.left, out: sn.out, sells: sn.sells, steps: [...sn.steps], seen: new Set(sn.seen), pending: 0, done: c.logged, logged: c.logged, snap: sn, todo: c.todo } } : {}),
+      ...(p.sellWhy ? { sellWhy: p.sellWhy } : {}),
+    };
+    st.real = Promise.resolve(st.realRes!);
+    T.state.set(p.mint, st); restoring.delete(p);
+    owned.set(p.mint, { label: T.label, at: p.entryMs / 1000 });
+    const r = resumeAt(p, Date.now()), late = "overdueS" in r;
+    const next = late ? `waktu jualnya sudah lewat ${fmtDur(r.overdueS)} → dijual sekarang` : `jual otomatis jam ${clock(p.sellAt)} ${TZ_LBL}`;
+    say(`${pre(T)} POSISI DILANJUTKAN ${label(p.mint)}: masuk ${clock(p.entryMs)} · ${next}`,
+      `${tgHead("♻️", T.label, "POSISI DILANJUTKAN")}\n${tgTokShort(p.mint)}\n🕐 Masuk ${clock(p.entryMs)} ${TZ_LBL} · ⏰ ${esc(next)}`);
+    if (st.idealPnl !== undefined && !st.realDone) { // the ideal sell was recorded, the realistic one was still on its way
+      const px = (await priceOrLast(p.mint, 20_000))?.price ?? p.paper.buyPx;
+      void drySell(T, p.mint, st.buySig ?? "", sp0, px).catch(() => null);
+      const rr = await realExit(T, st, p.mint, "dilanjutkan setelah restart", px, (await withTimeout(solUsd(), 6000)) ?? sp0);
+      say(`${pre(T)} ${label(p.mint)} || ${rr.text}`, `${tgHead("🧪", T.label, "REALISTIS SELESAI")}\n${tgTokShort(p.mint)}\n${rr.html}`);
+    }
+    for (const x of st.cicil?.todo.splice(0) ?? []) void cicilSell(T, p.mint, x.fr, x.key, x.why); // sells that were running
+    if (p.sellWhy) void paperSell(T, p.mint, p.sellWhy);
+    if (late) { sellAll(T, p.mint, `rencana (terlambat ${fmtDur(r.overdueS)}, trader mati)`); return; }
+    st.sellTimer = setTimeout(() => void planned(T, p.mint, st), r.sellInMs);
+    // What did he do while we were away? Read his txs since the buy that opened this position, oldest first.
+    if (!p.buySig) return;
+    const sigs = await provider.getSignatures(T.w, { until: p.buySig, limit: 1000 }).catch(() => null);
+    if (!sigs) console.log(`${pre(T)} [peringatan] riwayat selama trader mati tidak terbaca untuk ${label(p.mint)}`);
+    const todo = [p.buySig, ...(sigs ?? []).filter((x) => !x.err && (x.blockTime ?? Infinity) >= p.firstBuy).map((x) => x.signature).reverse()];
+    for (const sig of todo) if (!st.applied.has(sig)) await handle(T, sig);
+  };
+  let streamSt = "menyambung", fastSt = "menyambung";
+
   await provider.start(targets.map((T) => T.w), (nt) => { const T = byWallet.get(nt.wallet); if (T && !nt.err) {
     // Wallets that are mentioned in many txs they did not sign (transfers to them, account setup, bot traffic)
     // would fill the RPC queue: fetch only txs whose logs look like a swap.
     if (nt.logs && !maybeSwap(nt.logs, T.w)) { useRpc(`stream-dilewati-bukan-swap-${T.label}`); return; }
     if (provider.queued > 300) { useRpc(`stream-dilewati-antrean-${T.label}`); return; } // the poll still catches his own txs
     void handle(T, nt.signature);
-  } }, (s) => console.log(`   stream: ${s}`));
+  } }, (s) => { streamSt = s; console.log(`   stream: ${s}`); });
   // Safety poll for missed notifications (spread over the interval so the RPC load stays flat).
   const POLL_MS = Math.max(20_000, targets.length * 5_000);
   let pi = 0;
@@ -1101,7 +1265,8 @@ async function live(minutes: number) {
     if (ev.vSol > 0 && ev.vTok > 0) evPx.set(ev.mint, { px: ev.vSol / 1e9 / (ev.vTok / 1e6), at: Date.now() }); // Pump.fun tokens: 6 decimals
     const st = T.state.get(ev.mint);
     if (!ev.isBuy) T.soldAt.set(ev.mint, Math.max(T.soldAt.get(ev.mint) ?? 0, ev.ts));
-    if (ev.isBuy && (!st || canReopen(st, ev.ts))) {
+    if (!T.ready && !st) return; // the confirmed path keeps it for later
+    if (ev.isBuy && T.ready && (!st || canReopen(st, ev.ts))) {
       startNew(T, { mint: ev.mint, t: ev.ts, slot: 0, sig: ev.sig, v: 0, sol: -ev.sol, stable: 0, pre: 0, ata: null }, ` (cepat, ${lag.toFixed(1)}s setelah tx dia)`, st);
       return;
     }
@@ -1123,6 +1288,7 @@ async function live(minutes: number) {
     const ping = setInterval(() => { if (ws.readyState === WebSocket.OPEN) ws.ping(); }, 30_000);
     ws.on("open", () => {
       targets.forEach((T, i) => ws.send(JSON.stringify({ jsonrpc: "2.0", id: i + 1, method: "logsSubscribe", params: [{ mentions: [T.w] }, { commitment: "processed" }] })));
+      fastSt = "connected";
       console.log(`   fast stream (processed): connected · ${targets.length} target`);
     });
     ws.on("message", (raw) => {
@@ -1142,7 +1308,7 @@ async function live(minutes: number) {
       }
     });
     ws.on("error", () => {});
-    ws.on("close", () => { clearInterval(ping); if (!fastStop) { console.log("   fast stream: reconnecting"); setTimeout(openFast, 2000); } });
+    ws.on("close", () => { clearInterval(ping); if (!fastStop) { fastSt = "reconnecting"; console.log("   fast stream: reconnecting"); setTimeout(openFast, 2000); } });
   };
   openFast();
   // RPC queue watch: every call shares one rate-limited FIFO queue; a long queue delays detection and price lookups.
@@ -1197,18 +1363,65 @@ async function live(minutes: number) {
       }
       return `🖐 Menjual ${tgLabel(mints[0]!)} sekarang (ideal, realistis & cicil)… hasilnya menyusul di pesan PAPER SELL.`;
     });
+    const sellEverything = (why: string) => { const open = openPositions(); for (const p of open) sellAll(p.T, p.mint, why); return open.length; };
+    const setStopped = (stopped: boolean) => { control.stopped = stopped; control.since = new Date().toISOString(); saveControl(CONTROL_FILE, control); console.log(`[kendali] ${stopped ? "DIHENTIKAN: tidak beli token baru" : "DILANJUTKAN"}`); };
+    tg.command("stop", async () => {
+      setStopped(true);
+      const k = openPositions().length;
+      return `⛔ <b>Trader dihentikan: tidak beli token baru.</b>\n${k ? `📂 ${k} posisi terbuka tetap dijaga dan dijual sesuai aturan.` : "📭 Tidak ada posisi terbuka."}\nTetap berhenti walaupun VPS restart.\n\n/lanjut → mulai beli lagi\n/darurat → jual semua sekarang`;
+    });
+    tg.command("darurat", async () => {
+      setStopped(true);
+      const k = sellEverything(EMERGENCY_WHY);
+      return `🚨 <b>BERHENTI DARURAT</b>\n⛔ Tidak beli token baru.\n${k ? `🖐 Menjual semua ${k} posisi sekarang… hasilnya menyusul.` : "📭 Tidak ada posisi terbuka."}\n\n/lanjut → mulai beli lagi`;
+    });
+    tg.command("lanjut", async () => {
+      if (!control.stopped) return "🟢 Trader memang sedang jalan.";
+      setStopped(false);
+      return "🟢 <b>Trader lanjut.</b> Beli baru dari target diikuti lagi.";
+    });
+    tg.command("status", async () => {
+      const f = followed(), wait = f.filter((T) => !T.ready);
+      return [
+        control.stopped ? `⛔ <b>Dihentikan</b>${control.since ? ` sejak ${clock(Date.parse(control.since))} ${TZ_LBL}` : ""}: tidak beli token baru (/lanjut)` : "🟢 <b>Trader jalan</b>",
+        `🎯 Target siap: ${f.length - wait.length}/${f.length}${wait.length ? ` · masih belajar: ${wait.map((T) => esc(T.label)).join(", ")}` : ` (${f.map((T) => esc(T.label)).join(", ")})`}`,
+        `📂 Posisi terbuka: ${openPositions().length}`,
+        `🔌 Koneksi Solana: ${streamSt === "connected" && fastSt === "connected" ? "tersambung" : esc(`${streamSt} / ${fastSt}`)}`,
+        `⏱ Menyala sejak ${clock(startedMs)} ${TZ_LBL} (${fmtDur((Date.now() - startedMs) / 1000)})`,
+      ].join("\n");
+    });
     tg.command("posisi", async () => {
       const open = openPositions();
       return open.length ? `📂 <b>Posisi paper terbuka (${open.length})</b>\n${open.map(posLine).join("\n")}` : "📭 Tidak ada posisi paper yang terbuka.";
     });
+    tg.command("kering", async () => {
+      const rows = dryRows(), buys = rows.filter((r) => r["action"] === "BUY"), sells = rows.filter((r) => r["action"] === "SELL");
+      if (!rows.length) return dry ? "🧾 Belum ada uji kering. Hasilnya muncul setelah pembelian paper berikutnya." : "🧾 Uji kering dimatikan.";
+      const is = (l: DryRow[], s: string) => l.filter((r) => r["status"] === s);
+      const done = sells.filter((r) => r["pnlUsd"] !== ""), pnl = done.reduce((a, r) => a + Number(r["pnlUsd"]), 0), wins = done.filter((r) => Number(r["pnlUsd"]) > 0).length;
+      const tested = buys.filter((r) => r["status"] !== "untested").length, un = is(sells, "untested").length;
+      const why = new Map<string, number>();
+      for (const r of [...is(buys, "fail"), ...is(sells, "fail")]) { const k = `${r["action"] === "BUY" ? "beli" : "jual"}: ${r["why"]}`; why.set(k, (why.get(k) ?? 0) + 1); }
+      const diff = is(buys, "ok").filter((r) => Number(r["paperPx"]) > 0).map((r) => (Number(r["dryPx"]) / Number(r["paperPx"]) - 1) * 100);
+      return [
+        "🧾 <b>Uji kering</b> (order asli disimulasikan, tidak dikirim)",
+        `🛒 Beli lolos: <b>${is(buys, "ok").length}/${tested}</b>`,
+        `🏁 Jual lolos: <b>${is(sells, "ok").length}/${is(sells, "ok").length + is(sells, "fail").length}</b>`,
+        `💵 PnL: <b>${usdSigned(pnl)}</b> dari ${done.length} trade (${wins} menang)`,
+        ...(diff.length ? [`📍 Harga beli vs harga pasar saat itu: ${pctSigned(median(diff))} (median, termasuk fee)`] : []),
+        ...[...why].sort((a, b) => b[1] - a[1]).slice(0, 5).map(([k, n]) => `• ${n}x ${esc(k)}`),
+        ...(un ? [`❔ ${un} trade tidak teruji, tidak dihitung`] : []),
+      ].join("\n");
+    });
     tg.command("target", async (args) => {
       if ((args[0] ?? "").toLowerCase() === "reset") {
-        const { done, ...old } = goal;
+        const { done, counted: _counted, ...old } = goal;
         Object.assign(goal, newGoal(), { done: [...(done ?? []), old] });
         saveGoal();
         return `🔄 Target lama disimpan (ideal ${usdSigned(old.ideal)}, ${old.n} trade). Target baru $${goal.goalUsd} mulai dari $0.`;
       }
       return [
+        ...(control.stopped ? ["⛔ <b>Trader sedang dihentikan</b> (/lanjut)"] : []),
         `🏆 <b>Target untung gabungan semua target: $${goal.goalUsd}</b>`,
         `📅 Sejak ${esc(goal.since.slice(0, 16).replace("T", " "))} UTC · tidak ter-reset saat restart`,
         `• Ideal: ${goalBar(goal.ideal)} <b>${usdSigned(goal.ideal)}</b> (${goalPct(goal.ideal)}) · ${goal.wins}/${goal.n} menang${goal.reachedIdeal ? " ✅" : ""}`,
@@ -1217,10 +1430,13 @@ async function live(minutes: number) {
         `<i>/target reset → simpan yang lama, mulai target baru</i>`,
       ].join("\n");
     });
-    tg.command("help", async () => "🤖 <b>Perintah paper trader</b>\n/sell <i>nama_token</i> → jual paksa posisi itu sekarang\n/posisi → daftar posisi terbuka\n/target → progres target untung $" + goal.goalUsd + "\n/help → bantuan ini");
+    tg.command("help", async () => "🤖 <b>Perintah paper trader</b>\n/sell <i>nama_token</i> → jual paksa posisi itu sekarang\n/posisi → daftar posisi terbuka\n/status → keadaan trader\n/kering → hasil uji kering (order asli, tidak dikirim)\n/stop → berhenti beli token baru (posisi terbuka tetap dijaga)\n/darurat → berhenti beli dan jual semua sekarang\n/lanjut → mulai beli lagi\n/target → progres target untung $" + goal.goalUsd + "\n/help → bantuan ini");
     void tg.startPolling();
   }
   console.log(`TARGET $${goal.goalUsd} (gabungan, tersimpan di ${GOAL_FILE}, sejak ${goal.since.slice(0, 16)}): ideal ${usdSigned(goal.ideal)} (${goal.n} trade) · realistis ${usdSigned(goal.real)} · cicil ${usdSigned(goal.cicil)}`);
+  persist(); // the file exists from the start (the VPS scripts look for it)
+  if (saved.problem) say(`[peringatan] ${saved.problem}`, `⚠️ <b>Catatan posisi bermasalah</b>\n${esc(saved.problem)}`);
+  if (control.stopped) say("[kendali] trader dalam keadaan DIHENTIKAN: tidak beli token baru", "⛔ Trader menyala dalam keadaan <b>dihentikan</b>. Ketik /lanjut untuk mulai beli lagi.");
   console.log("perpanjangan: selama waktu tambahan holder, caller jual berapa pun → ikut jual semua");
   console.log("\nMemantau semua target… ranking harian dikirim tiap pukul 00:00 (Ctrl+C untuk berhenti)");
   const stop = async () => {
@@ -1228,6 +1444,9 @@ async function live(minutes: number) {
     if (rankTimer) clearTimeout(rankTimer);
     clearInterval(queueTimer);
     fastStop = true; fastWs?.close();
+    persist();
+    const left = openPositions().length;
+    if (left) console.log(`${left} posisi terbuka disimpan dan dilanjutkan saat trader menyala lagi`);
     tg?.stop();
     await provider.stop();
     console.log(`\nRingkasan paper live: ${n} trade selesai, ${wins} menang, PnL ${realized.toFixed(2)} USD`);
@@ -1237,7 +1456,18 @@ async function live(minutes: number) {
     if (lags.length) console.log(`Latensi deteksi cepat: median ${median(lags).toFixed(1)}s dari ${lags.length} event`);
     process.exit(0);
   };
-  process.on("SIGINT", () => void stop());
+  process.on("SIGINT", () => void stop()); process.on("SIGTERM", () => void stop());
+  for (const p of saved.positions) void restore(p).catch((e) => say(`[${p.label}] [peringatan] posisi ${p.mint} gagal dilanjutkan: ${(e as Error).message}`));
+  for (const T of followed()) {
+    for (let i = 1; ; i++) {
+      try { await learnTarget(T, sp0); break; }
+      catch (e) { console.log(`${pre(T)} [peringatan] riwayat gagal dibaca (${i}x): ${(e as Error).message}; dicoba lagi`); await sleep(Math.min(60_000, 5000 * i)); }
+    }
+    T.ready = true;
+    for (const t of T.backlog.splice(0)) onTrade(T, t);
+    console.log(`${pre(T)} SIAP · beli barunya mulai diikuti`);
+  }
+  say(`SEMUA TARGET SIAP · ${followed().length} target`, `✅ <b>Trader siap</b> · ${followed().length} target: ${followed().map((T) => esc(T.label)).join(", ")}${control.stopped ? "\n⛔ Masih dihentikan (/lanjut)" : ""}`);
   if (minutes > 0) { await sleep(minutes * 60_000); await stop(); }
 }
 
