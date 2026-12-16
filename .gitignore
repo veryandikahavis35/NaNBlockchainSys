@@ -1,0 +1,17 @@
+node_modules/
+dist/
+.next/
+coverage/
+*.log
+.env
+.env.*
+!.env.example
+backups/
+*.dump
+*.sql.gz
+# Never commit keys / keypairs
+*.pem
+*keypair*.json
+id.json
+# Followed wallets and paper results: private, the GitHub repo is public
+targets/

@@ -1,0 +1,40 @@
+{
+  "name": "solana-wallet-intelligence",
+  "private": true,
+  "version": "0.0.1",
+  "type": "module",
+  "description": "Local Solana wallet intelligence bot. Phase 0: monitor-only skeleton. No signing, no live trading.",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev:api": "npm run dev -w @swi/api",
+    "dev:worker": "npm run dev -w @swi/worker",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "check:secrets": "node scripts/check-secrets.mjs",
+    "db:up": "docker compose up -d",
+    "db:down": "docker compose down",
+    "db:migrate": "node --env-file-if-exists=.env scripts/migrate.mjs",
+    "check:config": "tsx --env-file-if-exists=.env scripts/check-config.ts",
+    "check:connect": "tsx --env-file-if-exists=.env scripts/check-connect.ts",
+    "wallet": "tsx --env-file-if-exists=.env scripts/wallet.ts",
+    "demo:random": "tsx --env-file-if-exists=.env scripts/verify-mainnet.ts",
+    "analyze": "tsx --env-file-if-exists=.env scripts/analyze-wallet.ts",
+    "paper": "tsx --env-file-if-exists=.env scripts/paper-caller.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@types/pg": "^8.11.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0",
+    "vitest": "^5.1.2"
+  },
+  "dependencies": {
+    "pg": "^8.13.0"
+  }
+}

@@ -1,0 +1,1276 @@
+/**
+ * PAPER TRADING ONLY: no keys, no signing, no real orders. Simulates following one wallet ("caller").
+ *
+ * Rule (from the user):
+ *  1. When the caller buys a NEW token, paper-buy $PAPER_USD of it PAPER_DELAY_SEC (30 s) after his first buy.
+ *  2. Learn how long he holds: for every token he has fully exited (position <= 1% of peak), record
+ *     hold = full exit time - first buy time. Prediction = median of the last 20 holds known at that moment.
+ *  3. Paper-sell everything at (his first buy + predicted hold - PAPER_EXIT_LEAD_SEC (60 s)).
+ *     Safety net: if he dumps first (his position falls to <= 10% of his peak after our entry), sell 1 s later.
+ *  Tokens where the planned sell would land before or right after our buy are skipped (no window).
+ *
+ * Usage:
+ *   npm run paper -- backtest [maxTx=400]   replay his recent history with real on-chain prices
+ *   npm run paper -- live [minutes=0]       follow one or more wallets live (0 = until Ctrl+C);
+ *                                           targets: PAPER_WALLETS="addr:label,addr:label" or targets/paper-targets.txt
+ *   npm run paper -- price <mint>           show the current price from each source
+ * Env: PAPER_WALLET, PAPER_USD=3, PAPER_DELAY_SEC=30, PAPER_EXIT_LEAD_SEC=60, PAPER_FEE_PCT=1.25,
+ *      PAPER_SLIPPAGE_PCT=1, PAPER_TX_COST_SOL=0.0001, PAPER_MIN_HISTORY=3
+ * Prices come from real swaps in the token (pool SOL change / pool token change), so fills are realistic but not exact.
+ */
+import { createHash } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import WebSocket from "ws";
+import { Metrics, SolanaRpcProvider, TelegramBot, TxFetcher, short, type RpcTransaction, type SignatureInfo } from "@swi/core";
+
+const MODE = process.argv[2] ?? "backtest";
+const ARG = Number(process.argv[3] ?? (MODE === "live" ? 0 : 400));
+const W = process.env.PAPER_WALLET || "6FWhUybWmnjsQ933v2r6o7bhEG5yH9g9XsV7NVWKj5EW";
+const USD = Number(process.env.PAPER_USD ?? 3);
+const DELAY = Number(process.env.PAPER_DELAY_SEC ?? (MODE === "live" ? 0 : 30));
+/** A token he traded before is followed again only if he did not buy it in the last PAPER_REBUY_HOURS (default 3). */
+const REBUY_SEC = Number(process.env.PAPER_REBUY_HOURS ?? 3) * 3600;
+/** A buy we only learn about this many seconds after it happened is not followed (the price has moved on). */
+const MAX_LATE = Number(process.env.PAPER_MAX_LATE_SEC ?? 30);
+const LEAD = Number(process.env.PAPER_EXIT_LEAD_SEC ?? 60);
+const FEE = Number(process.env.PAPER_FEE_PCT ?? 1.25) / 100;
+const SLIP = Number(process.env.PAPER_SLIPPAGE_PCT ?? 1) / 100;
+const TX_COST = Number(process.env.PAPER_TX_COST_SOL ?? 0.0001);
+const MIN_HISTORY = Number(process.env.PAPER_MIN_HISTORY ?? 3);
+/** >0 switches to the fixed-exit rule: sell this many seconds after his first buy, or right after he sells. */
+const EXIT_AT = Number(process.env.PAPER_EXIT_AT_SEC ?? 0);
+/** Live only: at the planned sell, if the token has more than PAPER_HOLDER_MIN holders, wait PAPER_HOLDER_EXTRA_SEC longer (once). */
+const HOLDER_MIN = Number(process.env.PAPER_HOLDER_MIN ?? 25);
+const HOLDER_EXTRA = Number(process.env.PAPER_HOLDER_EXTRA_SEC ?? 120);
+/** Bigger crowd, longer hold: [min holders (inclusive), extra seconds], checked from the top. The last tier is "more than HOLDER_MIN". */
+const HOLDER_TIERS: [number, number][] = [[300, 300], [200, 240], [100, 180], [HOLDER_MIN + 1, HOLDER_EXTRA]];
+const holderExtra = (h: number) => HOLDER_TIERS.find(([min]) => h >= min) ?? null;
+/**
+ * Realistic paper model, run next to the ideal one (own CSV "...-real.csv"). What a real bot would face:
+ * - network delay: the tx lands REAL_LAT_*_MS after we decide, at the price of that moment;
+ * - failed tx (REAL_FAIL_PCT): the fee is still paid; a failed buy means no position, a failed sell is re-sent;
+ * - slippage limit (REAL_SLIP_TOL_PCT): a buy whose price ran up more than this is rejected (pump.fun behaviour);
+ * - priority fee + base fee per tx sent (REAL_PRIORITY_SOL);
+ * - own price impact (REAL_IMPACT_PCT) and random MEV / sandwich loss up to REAL_MEV_MAX_PCT, per side.
+ */
+const REAL = {
+  latBuy: Number(process.env.REAL_LAT_BUY_MS ?? 1500),
+  latSell: Number(process.env.REAL_LAT_SELL_MS ?? 1500),
+  fail: Number(process.env.REAL_FAIL_PCT ?? 10) / 100,
+  slipTol: Number(process.env.REAL_SLIP_TOL_PCT ?? 15) / 100,
+  prio: Number(process.env.REAL_PRIORITY_SOL ?? 0.0005),
+  base: 0.000005,
+  impact: Number(process.env.REAL_IMPACT_PCT ?? 0.5) / 100,
+  mev: Number(process.env.REAL_MEV_MAX_PCT ?? 2) / 100,
+  maxSellTries: 5,
+};
+const realRules = `REALISTIS: telat beli ${REAL.latBuy / 1000}s / jual ${REAL.latSell / 1000}s · tx gagal ${Math.round(REAL.fail * 100)}% · batas slippage ${Math.round(REAL.slipTol * 100)}% · priority fee ${REAL.prio} SOL/tx · price impact ${(REAL.impact * 100).toFixed(1)}% · MEV 0-${(REAL.mev * 100).toFixed(0)}% per sisi`;
+type RealBuy = { ok: true; tokens: number; solIn: number; px: number; feeSol: number; latS: number } | { ok: false; why: string; feeSol: number };
+const holderTierTxt = HOLDER_TIERS.map(([min, sec]) => `+${Math.round(sec / 60)} mnt jika holder ${min === HOLDER_MIN + 1 ? `> ${HOLDER_MIN}` : `≥ ${min}`}`).reverse().join(" / ");
+/**
+ * Live only: follow his buy only if he paid at least this much (USD, from SOL/USDC/USDT spent).
+ * Default $20 (fixed). With PAPER_MIN_CALLER_USD=auto: PAPER_MIN_AUTO_PCT (25%) of the median size of his real first buys,
+ * learned from his history and updated with every new first buy.
+ */
+// default: fixed $20 (user's choice); PAPER_MIN_CALLER_USD=auto switches back to the automatic minimum
+const MIN_FIXED = (process.env.PAPER_MIN_CALLER_USD ?? "20") === "auto" ? null : Number(process.env.PAPER_MIN_CALLER_USD ?? 20);
+const MIN_AUTO_PCT = Number(process.env.PAPER_MIN_AUTO_PCT ?? 25) / 100;
+/** Live targets file: one "address label" per line (used when PAPER_WALLETS is not set). */
+const TARGETS_FILE = "targets/paper-targets.txt";
+/** Wrapped / bridged / stable / liquid-staking / tokenized-stock tokens are never followed. */
+const WRAPPED_RE = /wrapped|wormhole|bridged|portal|staked|liquid stak|xstock|prestock|tokenized|\bstable ?coin\b|\bcorp\.?$|\binc\.?$/i;
+const WRAPPED_SYMBOLS = new Set(["USDC", "USDT", "PYUSD", "USDS", "USDG", "USD1", "EURC", "USDE", "WBTC", "CBBTC", "ZBTC", "TBTC", "XBTC", "WETH", "ETH", "BTC", "MSOL", "JITOSOL", "BSOL", "JUPSOL", "INF", "HSOL", "BNSOL", "SSOL", "VSOL", "JSOL", "STSOL", "LST", "JLP", "WSOL", "SOL"]);
+/** Backtest several buy delays at once, e.g. "3,10,20". */
+const DELAYS = (process.env.PAPER_DELAYS ?? String(DELAY)).split(",").map(Number).filter((x) => x >= 0);
+const QUOTES = new Set(["So11111111111111111111111111111111111111112", "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCE8BenwNYB"]);
+const WSOL = "So11111111111111111111111111111111111111112";
+
+const quiet = { info: () => {}, warn: () => {}, error: (o: object, m?: string) => console.error("  error:", m, JSON.stringify(o)) };
+const rpcMetrics = new Metrics();
+/** RPC calls by origin (live diagnostics: who fills the shared queue). */
+const rpcUse: Record<string, number> = {};
+const useRpc = (tag: string) => { rpcUse[tag] = (rpcUse[tag] ?? 0) + 1; };
+const provider = new SolanaRpcProvider({
+  name: "rpc",
+  rpcUrl: process.env.SOLANA_RPC_URL || "https://api.mainnet-beta.solana.com",
+  wsUrl: process.env.SOLANA_WS_URL || "wss://api.mainnet-beta.solana.com",
+  maxRps: Number(process.env.RPC_MAX_RPS ?? 5),
+  metrics: rpcMetrics,
+  log: quiet,
+});
+const chatIds = (process.env.TELEGRAM_ALLOWED_CHAT_IDS ?? "").split(",").map((s) => s.trim()).filter((s) => /^-?\d+$/.test(s)).map(Number);
+const tg = MODE === "live" && process.env.TELEGRAM_BOT_TOKEN && chatIds.length
+  ? new TelegramBot({ token: process.env.TELEGRAM_BOT_TOKEN, allowedChatIds: chatIds, log: { info: () => {}, warn: (o, m) => console.log(`[telegram] ${m ?? ""} ${JSON.stringify(o)}`) } })
+  : null;
+
+// ---------- helpers ----------
+const keysOf = (tx: RpcTransaction) => tx.transaction.message.accountKeys.map((k) => (typeof k === "string" ? k : k.pubkey));
+const isSigner = (tx: RpcTransaction, who: string) => tx.transaction.message.accountKeys.some((k) => typeof k !== "string" && k.pubkey === who && k.signer);
+const median = (a: number[]) => (a.length ? [...a].sort((x, y) => x - y)[Math.floor(a.length / 2)]! : NaN);
+const hhmmss = (s: number) => new Date(s * 1000).toISOString().slice(11, 19);
+const fmtDur = (s: number) => (s < 120 ? `${Math.round(s)}s` : `${(s / 60).toFixed(1)}m`);
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** Resolves to the promise's value, or to null after ms (the slow call keeps running but is no longer awaited). */
+const withTimeout = <T>(p: Promise<T>, ms: number): Promise<T | null> =>
+  Promise.race([p.catch(() => null), new Promise<null>((r) => setTimeout(() => r(null), ms))]);
+/** Last price we saw for each mint (fallback when a lookup times out). */
+const lastPx = new Map<string, { price: number; at: number }>();
+
+const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+/** Base58 for 32-byte public keys (no dependency). */
+function b58(buf: Uint8Array): string {
+  let n = BigInt("0x" + (Buffer.from(buf).toString("hex") || "0")), out = "";
+  while (n > 0n) { out = B58[Number(n % 58n)] + out; n /= 58n; }
+  for (const x of buf) { if (x !== 0) break; out = "1" + out; }
+  return out;
+}
+
+// ---------- token names ----------
+const names = new Map<string, string>();
+const supplies = new Map<string, number>(); // UI supply, for market cap
+/** Token symbol/name from Helius DAS getAsset, falling back to DexScreener. Cached; "" if unknown. */
+async function tokenName(mint: string): Promise<string> {
+  if (names.has(mint)) return names.get(mint)!;
+  let nm = "";
+  try {
+    const r = await fetch(process.env.SOLANA_RPC_URL || "", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getAsset", params: { id: mint } }), signal: AbortSignal.timeout(5000) });
+    const res = ((await r.json()) as { result?: { content?: { metadata?: { symbol?: string; name?: string } }; token_info?: { supply?: number; decimals?: number } } }).result;
+    const md = res?.content?.metadata, ti = res?.token_info;
+    if (ti?.supply && ti.decimals !== undefined) supplies.set(mint, ti.supply / 10 ** ti.decimals);
+    nm = fmtName(md?.symbol, md?.name);
+  } catch { /* fall through */ }
+  if (!nm) try {
+    const r = await fetch(`https://api.dexscreener.com/latest/dex/tokens/${mint}`, { signal: AbortSignal.timeout(5000) });
+    const p = ((await r.json()) as { pairs?: { baseToken?: { address?: string; symbol?: string; name?: string } }[] }).pairs?.find((x) => x.baseToken?.address === mint);
+    nm = fmtName(p?.baseToken?.symbol, p?.baseToken?.name);
+  } catch { /* unknown */ }
+  if (nm) names.set(mint, nm);
+  return nm;
+}
+function fmtName(sym?: string, name?: string): string {
+  const clean = (x?: string) => (x ?? "").replace(/[\u0000-\u001f,"]/g, " ").trim().slice(0, 40);
+  const a = clean(sym), b = clean(name);
+  return a && b && a.toLowerCase() !== b.toLowerCase() ? `${a} (${b})` : a || b;
+}
+/** "SYMBOL (Name) Abcd…wxyz" for display, or just the short address if the name is unknown. */
+const label = (mint: string) => (names.get(mint) ? `${names.get(mint)} ${short(mint)}` : short(mint));
+const esc = (x: string) => x.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+/** "3.196e-8 SOL ($1.86e-6) · MC $1.9k" */
+function fmtPx(mint: string, price: number, sp: number): string {
+  const usd = price * sp, sup = supplies.get(mint);
+  const k = (x: number) => (x >= 1e6 ? `${(x / 1e6).toFixed(2)}M` : x >= 1e3 ? `${(x / 1e3).toFixed(1)}k` : x.toFixed(0));
+  return `${price.toExponential(3)} SOL ($${usd.toPrecision(3)})${sup ? ` · MC $${k(usd * sup)}` : ""}`;
+}
+/** Number of wallets holding the token now (Helius DAS getTokenAccounts, first 1000 accounts; enough for a threshold). */
+async function holderCount(mint: string): Promise<number | null> {
+  try {
+    const r = await fetch(process.env.SOLANA_RPC_URL || "", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getTokenAccounts", params: { mint, limit: 1000, page: 1 } }), signal: AbortSignal.timeout(8000) });
+    const accs = ((await r.json()) as { result?: { token_accounts?: { owner: string; amount: number | string }[] } }).result?.token_accounts;
+    return accs ? new Set(accs.filter((a) => Number(a.amount) > 0).map((a) => a.owner)).size : null;
+  } catch { return null; }
+}
+/**
+ * Why his buy must NOT be followed, or null to follow it:
+ *  - he already held / traded this token before (not his first buy of it),
+ *  - wrapped, bridged, stable, liquid-staking or tokenized-stock token,
+ *  - small amount (< MIN_CALLER_USD paid in SOL/USDC/USDT, e.g. bait buys or token-to-token swaps).
+ */
+async function skipReason(t: Trade, nm: string, sp: number, minCallerUsd: number, w = W, prevBuy: number | null = null, info: { note?: string } = {}): Promise<string | null> {
+  const sym = (nm.split(" (")[0] ?? "").toUpperCase();
+  if (WRAPPED_RE.test(nm) || WRAPPED_SYMBOLS.has(sym)) return "token wrapped / stable / LST";
+  const paidUsd = Math.max(0, -t.stable) + Math.max(0, -t.sol) * sp;
+  if (paidUsd < minCallerUsd) return `nominal kecil ($${paidUsd.toFixed(2)} < min $${minCallerUsd.toFixed(0)})`;
+  // Re-buy rule: he may have traded this token before; follow only if he did not BUY it in the last REBUY_SEC.
+  const minH = `${+(REBUY_SEC / 3600).toFixed(2)} jam`;
+  if (prevBuy !== null && t.t - prevBuy < REBUY_SEC) return `beli ulang terlalu cepat (dia beli token ini ${fmtDur(t.t - prevBuy)} lalu, minimal ${minH})`;
+  let older = prevBuy !== null;
+  if (t.ata) { // his token account's history: look for a buy of this token in the window
+    useRpc("skip-cek-ata");
+    const sigs = await provider.getSignatures(t.ata, { limit: 20, before: t.sig }).catch(() => []);
+    if (sigs.length) older = true;
+    let fetched = 0;
+    for (const s of sigs) {
+      if (s.err) continue;
+      if ((s.blockTime ?? 0) < t.t - REBUY_SEC) break; // newest first: the rest is older than the window
+      if (++fetched > 8) return `beli ulang terlalu cepat (banyak transaksi token ini dalam ${minH} terakhir)`; // busy: be safe
+      useRpc("skip-cek-ata-tx");
+      const tx = await provider.getTransaction(s.signature).catch(() => null);
+      if (tx && tradesOf(tx, s.signature, w).some((x) => x.mint === t.mint && x.v > 0)) return `beli ulang terlalu cepat (dia beli token ini ${fmtDur(t.t - (s.blockTime ?? t.t))} lalu, minimal ${minH})`;
+    }
+  }
+  if (older || t.pre > 0) info.note = `beli ulang: tidak ada pembelian dia di token ini dalam ${minH} terakhir${t.pre > 0 ? " (dia masih pegang sisa)" : ""}`;
+  return null;
+}
+const tgLabel = (mint: string) => (names.get(mint) ? `<b>${esc(names.get(mint)!)}</b> ` : "") + `<code>${short(mint)}</code>`;
+
+// ---- Telegram message building blocks (console output stays plain) ----
+const kfmt = (x: number) => (x >= 1e6 ? `${(x / 1e6).toFixed(2)}M` : x >= 1e3 ? `${(x / 1e3).toFixed(1)}k` : x.toFixed(0));
+const usdSigned = (x: number) => `${x >= 0 ? "+" : "−"}$${Math.abs(x).toFixed(2)}`;
+const pctSigned = (x: number) => `${x >= 0 ? "+" : "−"}${Math.abs(x).toFixed(1)}%`;
+const tgHead = (icon: string, lbl: string, title: string) => `${icon} <b>[${esc(lbl)}] · ${title}</b>`;
+/** token name + full address (tap to copy) */
+const tgTok = (mint: string) => `🪙 ${names.get(mint) ? `<b>${esc(names.get(mint)!)}</b>` : "<i>token tanpa nama</i>"}\n<code>${mint}</code>`;
+const tgTokShort = (mint: string) => `🪙 ${tgLabel(mint)}`;
+const tgLinks = (mint: string) => `🔗 <a href="https://solscan.io/token/${mint}">Solscan</a> · <a href="https://dexscreener.com/solana/${mint}">DexScreener</a> · <a href="https://pump.fun/coin/${mint}">Pump</a>`;
+const tgPx = (mint: string, price: number, sp: number) => { const usd = price * sp, sup = supplies.get(mint); return `${price.toExponential(3)} SOL · ${sup ? `MC <b>$${kfmt(usd * sup)}</b>` : `$${usd.toPrecision(3)}`}`; };
+const holdTxt = (sec: number) => (sec < 60 ? `${Math.round(sec)} dtk` : `${Math.floor(sec / 60)}m ${Math.round(sec % 60)}s`);
+/** Wall-clock time for Telegram (default WIB). */
+const TZ = process.env.PAPER_TZ ?? "Asia/Jakarta", TZ_LBL = process.env.PAPER_TZ_LABEL ?? "WIB";
+const clock = (ms: number) => new Date(ms).toLocaleTimeString("en-GB", { timeZone: TZ, hour12: false });
+
+// ---------- combined profit goal: one goal for all targets, kept in a file so restarts and code updates do not reset it ----------
+const GOAL_FILE = "targets/paper-goal.json";
+const GOAL_USD = Number(process.env.PAPER_GOAL_USD ?? 50);
+interface Goal { goalUsd: number; since: string; ideal: number; n: number; wins: number; real: number; rN: number; cicil: number; cN: number; reachedIdeal: string | null; reachedReal: string | null; done?: Omit<Goal, "done">[] }
+const newGoal = (): Goal => ({ goalUsd: GOAL_USD, since: new Date().toISOString(), ideal: 0, n: 0, wins: 0, real: 0, rN: 0, cicil: 0, cN: 0, reachedIdeal: null, reachedReal: null });
+const loadGoal = (): Goal => {
+  try { if (existsSync(GOAL_FILE)) return { ...newGoal(), ...(JSON.parse(readFileSync(GOAL_FILE, "utf8")) as Partial<Goal>) }; }
+  catch (e) { console.log(`[target] ${GOAL_FILE} tidak terbaca (${(e as Error).message}); disalin ke .rusak dan mulai baru`); try { writeFileSync(GOAL_FILE + ".rusak", readFileSync(GOAL_FILE)); } catch { /* ignore */ } }
+  return newGoal();
+};
+const goal = loadGoal();
+if (process.env.PAPER_GOAL_USD) goal.goalUsd = GOAL_USD;
+const saveGoal = () => { writeFileSync(GOAL_FILE + ".tmp", JSON.stringify(goal, null, 1)); renameSync(GOAL_FILE + ".tmp", GOAL_FILE); };
+const goalBar = (v: number) => { const f = Math.max(0, Math.min(10, Math.floor((v / goal.goalUsd) * 10))); return "▓".repeat(f) + "░".repeat(10 - f); };
+const goalPct = (v: number) => `${Math.max(0, (v / goal.goalUsd) * 100).toFixed(0)}%`;
+const goalLine = () => `🏆 Target $${goal.goalUsd}: ${goalBar(goal.ideal)} <b>${usdSigned(goal.ideal)}</b> (${goalPct(goal.ideal)}) · realistis ${usdSigned(goal.real)}`;
+/** Readable sell reason for Telegram (the CSV keeps the short code the ranking relies on). */
+const MANUAL_WHY = "jual manual (telegram)";
+const whyTxt = (why: string) => {
+  let m: RegExpMatchArray | null;
+  const ext = why.startsWith("caller jual") && why.includes("perpanjangan") ? " · saat perpanjangan (berapa pun jumlahnya)" : "";
+  if ((m = why.match(/^caller jual \(cepat, ([\d.]+)s\)/))) return `🏃 Ikut caller jual (${m[1]} dtk setelah dia)${ext}`;
+  if (why.startsWith("caller jual")) return `🏃 Ikut caller jual${ext}`;
+  if (why === "caller sudah keluar") return "🏃 Caller sudah keluar duluan";
+  if ((m = why.match(/^rencana \+(\d+) mnt \(holder (.+)\)$/))) return `⏰ Jual otomatis + perpanjangan ${m[1]} mnt (holder ${esc(m[2]!)})`;
+  if (why === "rencana") return `⏰ Jual otomatis${EXIT_AT > 0 ? ` (${Math.round(EXIT_AT / 60)} mnt)` : ""}`;
+  if (why === MANUAL_WHY) return "🖐 Jual manual lewat Telegram (/sell)";
+  return esc(why);
+};
+
+/** Token deltas (UI units) per owner for one mint. */
+function ownerDeltas(tx: RpcTransaction, mint: string): Map<string, number> {
+  const d = new Map<string, number>();
+  for (const b of tx.meta?.preTokenBalances ?? []) if (b.mint === mint && b.owner) d.set(b.owner, (d.get(b.owner) ?? 0) - Number(b.uiTokenAmount.amount) / 10 ** b.uiTokenAmount.decimals);
+  for (const b of tx.meta?.postTokenBalances ?? []) if (b.mint === mint && b.owner) d.set(b.owner, (d.get(b.owner) ?? 0) + Number(b.uiTokenAmount.amount) / 10 ** b.uiTokenAmount.decimals);
+  return d;
+}
+
+/** Execution price (SOL per token) of a swap, from the pool's side: |pool SOL change| / |pool token change|. */
+function poolPrice(tx: RpcTransaction, mint: string): number | null {
+  if (!tx.meta || tx.meta.err) return null;
+  const keys = keysOf(tx);
+  let pool: string | null = null, poolTok = 0;
+  for (const [owner, v] of ownerDeltas(tx, mint)) {
+    if (isSigner(tx, owner) || Math.abs(v) <= Math.abs(poolTok)) continue;
+    pool = owner; poolTok = v;
+  }
+  if (!pool || !poolTok) return null;
+  const i = keys.indexOf(pool);
+  let sol = i >= 0 ? (tx.meta.postBalances[i]! - tx.meta.preBalances[i]!) / 1e9 : 0;
+  sol += ownerDeltas(tx, WSOL).get(pool) ?? 0;
+  if (!sol || Math.sign(sol) === Math.sign(poolTok)) return null; // pool must give tokens for SOL or vice versa
+  return Math.abs(sol) / Math.abs(poolTok);
+}
+
+interface Trade { mint: string; t: number; slot: number; sig: string; v: number; sol: number; /** USDC+USDT change of the wallet (some wallets trade with stablecoins) */ stable: number; /** his balance of this token before the tx */ pre: number; /** his token account for this mint */ ata: string | null }
+/** The wallet's token trades in one tx (non-quote mints only). */
+function tradesOf(tx: RpcTransaction, sig: string, w = W): Trade[] {
+  if (!tx.meta || tx.meta.err || !isSigner(tx, w)) return [];
+  const keys = keysOf(tx);
+  const i = keys.indexOf(w);
+  const sol = (tx.meta.postBalances[i]! - tx.meta.preBalances[i]!) / 1e9;
+  const mints = new Set<string>();
+  for (const b of [...(tx.meta.preTokenBalances ?? []), ...(tx.meta.postTokenBalances ?? [])]) if (b.owner === w && !QUOTES.has(b.mint)) mints.add(b.mint);
+  const out: Trade[] = [];
+  let stable = 0;
+  for (const q of QUOTES) if (q !== WSOL) stable += ownerDeltas(tx, q).get(w) ?? 0;
+  for (const m of mints) {
+    const v = ownerDeltas(tx, m).get(w) ?? 0;
+    const preB = (tx.meta.preTokenBalances ?? []).find((b) => b.owner === w && b.mint === m);
+    const anyB = preB ?? (tx.meta.postTokenBalances ?? []).find((b) => b.owner === w && b.mint === m);
+    const pre = preB ? Number(preB.uiTokenAmount.amount) / 10 ** preB.uiTokenAmount.decimals : 0;
+    const ata = anyB ? keys[anyB.accountIndex] ?? null : null;
+    if (Math.abs(v) > 0) out.push({ mint: m, t: tx.blockTime ?? 0, slot: tx.slot, sig, v, sol, stable, pre, ata });
+  }
+  return out;
+}
+
+interface Episode { mint: string; firstBuy: number; firstSig: string; peak: number; exit: number | null; trades: Trade[] }
+/** Group trades per mint into one episode: first buy -> full exit (position <= 1% of peak). */
+function episodes(trades: Trade[]): Episode[] {
+  const by = new Map<string, Trade[]>();
+  for (const t of trades) (by.get(t.mint) ?? by.set(t.mint, []).get(t.mint)!).push(t);
+  const eps: Episode[] = [];
+  for (const [mint, list] of by) {
+    list.sort((a, b) => a.slot - b.slot || a.t - b.t);
+    if (list[0]!.v <= 0) continue; // history starts mid-position: unknown first buy
+    let pos = 0, peak = 0, exit: number | null = null;
+    for (const t of list) {
+      pos += t.v; peak = Math.max(peak, pos);
+      exit = pos <= peak * 0.01 ? t.t : null;
+    }
+    eps.push({ mint, firstBuy: list[0]!.t, firstSig: list[0]!.sig, peak, exit, trades: list });
+  }
+  return eps.sort((a, b) => a.firstBuy - b.firstBuy);
+}
+
+/** Time our safety net fires: his position <= 10% of his peak since `after` (with a positive peak). */
+function dumpTime(ep: Episode, after: number): number | null {
+  let pos = 0, peakSince = 0;
+  for (const t of ep.trades) {
+    const prev = pos;
+    pos += t.v;
+    if (t.t < after) continue;
+    peakSince = Math.max(peakSince, prev, pos);
+    // Fixed-exit rule: any real sell (>=10% of what he held) means "he sold" -> we leave.
+    if (EXIT_AT > 0 && t.v < 0 && prev > 0 && -t.v >= prev * 0.1) return t.t;
+    if (t.v < 0 && peakSince > 0 && pos <= peakSince * 0.1) return t.t;
+  }
+  return null;
+}
+
+async function solUsd(): Promise<number> {
+  const j = (await fetch(`https://api.dexscreener.com/latest/dex/tokens/${WSOL}`, { signal: AbortSignal.timeout(5000) }).then((r) => r.json())) as { pairs?: { quoteToken: { symbol: string }; baseToken: { address: string }; priceUsd: string; liquidity?: { usd?: number } }[] };
+  const p = (j.pairs ?? []).filter((x) => x.baseToken.address === WSOL && /USDC|USDT/.test(x.quoteToken.symbol)).sort((a, b) => (b.liquidity?.usd ?? 0) - (a.liquidity?.usd ?? 0))[0];
+  if (!p) throw new Error("SOL price unavailable");
+  return Number(p.priceUsd);
+}
+
+async function walletTrades(maxTx: number, w = W): Promise<Trade[]> {
+  const sigs: SignatureInfo[] = [];
+  let before: string | undefined;
+  while (sigs.filter((s) => !s.err).length < maxTx * 1.3) {
+    const b = await provider.getSignatures(w, { limit: 1000, ...(before ? { before } : {}) });
+    sigs.push(...b);
+    if (b.length < 1000) break;
+    before = b[b.length - 1]!.signature;
+  }
+  const ok = sigs.filter((s) => !s.err).slice(0, maxTx);
+  const out: Trade[] = [];
+  let n = 0;
+  for (const s of ok) {
+    const tx = await provider.getTransaction(s.signature).catch(() => null);
+    if (tx) out.push(...tradesOf(tx, s.signature, w));
+    if (++n % 100 === 0) console.log(`   ${n}/${ok.length} tx caller…`);
+  }
+  return out;
+}
+
+// ---------- pricing over a token's history ----------
+const sigCache = new Map<string, SignatureInfo[]>();
+async function tokenSigsSince(mint: string, since: number): Promise<SignatureInfo[] | null> {
+  if (sigCache.has(mint)) return sigCache.get(mint)!;
+  const all: SignatureInfo[] = [];
+  let before: string | undefined;
+  for (let page = 0; page < 60; page++) {
+    const b = await provider.getSignatures(mint, { limit: 1000, ...(before ? { before } : {}) });
+    all.push(...b);
+    if (b.length < 1000 || (b[b.length - 1]!.blockTime ?? 0) < since - 5) {
+      const asc = all.reverse();
+      sigCache.set(mint, asc);
+      return asc;
+    }
+    before = b[b.length - 1]!.signature;
+  }
+  return null; // too much activity to page back
+}
+/** Price of the first real swap at or after time t (falls back to the last swap before t if the token went silent). */
+async function priceAt(mint: string, sigs: SignatureInfo[], t: number, maxTries = 40): Promise<{ price: number; at: number } | null> {
+  const start = sigs.findIndex((s) => (s.blockTime ?? 0) >= t);
+  const order = start >= 0 ? [...sigs.slice(start), ...sigs.slice(0, start).reverse()] : [...sigs].reverse();
+  let tries = 0;
+  for (const s of order) {
+    if (s.err) continue;
+    if (++tries > maxTries) break; // many bot txs touch the mint without moving any balance
+    useRpc("harga-swap-tx");
+    const tx = await provider.getTransaction(s.signature).catch(() => null);
+    const p = tx ? poolPrice(tx, mint) : null;
+    if (p) return { price: p, at: tx!.blockTime ?? 0 };
+  }
+  return null;
+}
+/** Latest swap price; retried because a token only seconds old may not be indexed yet. */
+const PUMP_PROGRAM = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P";
+async function rawRpc<T>(method: string, params: unknown): Promise<T | null> {
+  try {
+    const r = await fetch(process.env.SOLANA_RPC_URL || "", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), signal: AbortSignal.timeout(6000) });
+    return ((await r.json()) as { result?: T }).result ?? null;
+  } catch { return null; }
+}
+/**
+ * Spot price (SOL per token) read straight from the Pump.fun bonding-curve account:
+ * virtual SOL reserves / virtual token reserves. Works even when the token is flooded with bot txs
+ * that touch the mint without moving balances. null if the token is not on a live Pump.fun curve.
+ */
+const curveCache = new Map<string, { curve: string; decimals: number }>(); // mint -> bonding-curve account (found once, then 1 call per price)
+async function readCurve(curve: string, decimals: number, commitment: string): Promise<number | null | "notcurve"> {
+  const bc = await rawRpc<{ value: { owner: string; data: [string, string] } | null }>("getAccountInfo", [curve, { encoding: "base64", commitment }]);
+  if (bc?.value?.owner !== PUMP_PROGRAM) return "notcurve";
+  const buf = Buffer.from(bc.value.data[0], "base64");
+  if (buf.length < 49) return null;
+  // layout: 8-byte discriminator, virtualTokenReserves u64, virtualSolReserves u64, realToken u64, realSol u64, supply u64, complete bool
+  const vTok = Number(buf.readBigUInt64LE(8)), vSol = Number(buf.readBigUInt64LE(16)), complete = buf[48] === 1;
+  if (complete || !vTok || !vSol) return null; // migrated: the curve no longer prices the token
+  return vSol / 1e9 / (vTok / 10 ** decimals);
+}
+async function curvePrice(mint: string, commitment = "confirmed"): Promise<number | null> {
+  const c = curveCache.get(mint);
+  if (c) { const p = await readCurve(c.curve, c.decimals, commitment); return p === "notcurve" ? null : p; }
+  const la = await rawRpc<{ value: { address: string; decimals: number }[] }>("getTokenLargestAccounts", [mint, { commitment }]);
+  for (const acc of la?.value?.slice(0, 3) ?? []) {
+    const ta = await rawRpc<{ value: { data: { parsed?: { info?: { owner?: string } } } } | null }>("getAccountInfo", [acc.address, { encoding: "jsonParsed", commitment }]);
+    const owner = ta?.value?.data?.parsed?.info?.owner;
+    if (!owner) continue;
+    const p = await readCurve(owner, acc.decimals, commitment);
+    if (p === "notcurve") continue;
+    curveCache.set(mint, { curve: owner, decimals: acc.decimals });
+    return p;
+  }
+  return null;
+}
+/** Last price from DexScreener (SOL per token), used when neither the curve nor recent swaps give one. */
+async function dexPrice(mint: string): Promise<number | null> {
+  try {
+    const r = await fetch(`https://api.dexscreener.com/latest/dex/tokens/${mint}`, { signal: AbortSignal.timeout(5000) });
+    const pairs = ((await r.json()) as { pairs?: { baseToken?: { address?: string }; quoteToken?: { symbol?: string }; priceNative?: string; liquidity?: { usd?: number } }[] }).pairs ?? [];
+    const p = pairs.filter((x) => x.baseToken?.address === mint && x.quoteToken?.symbol === "SOL").sort((a, b) => (b.liquidity?.usd ?? 0) - (a.liquidity?.usd ?? 0))[0];
+    const v = Number(p?.priceNative);
+    return v > 0 ? v : null;
+  } catch { return null; }
+}
+/** Current price: Pump.fun curve first, then the latest real swap (100 recent txs), then DexScreener. */
+async function latestPrice(mint: string): Promise<{ price: number; at: number; src: string } | null> {
+  const keep = <T extends { price: number; at: number }>(x: T) => { lastPx.set(mint, { price: x.price, at: Date.now() }); return x; };
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const now = Math.floor(Date.now() / 1000);
+    const c = await curvePrice(mint, "processed");
+    if (c) return keep({ price: c, at: now, src: "curve" });
+    useRpc("harga-swap-sigs");
+    const sigs = await provider.getSignatures(mint, { limit: 100 }).catch(() => []);
+    const p = await priceAt(mint, [...sigs].reverse(), Number.MAX_SAFE_INTEGER, 15); // 15 txs: every call waits in the shared RPC queue
+    if (p) return keep({ ...p, src: "swap" });
+    const d = await dexPrice(mint);
+    if (d) return keep({ price: d, at: now, src: "dexscreener" });
+    await sleep(1500);
+  }
+  return null;
+}
+/** latestPrice, bounded in time: on timeout, the last price seen for this mint (marked), else null. */
+async function priceOrLast(mint: string, ms: number): Promise<{ price: number; at: number; src: string } | null> {
+  const p = await withTimeout(latestPrice(mint), ms);
+  if (p) return p;
+  const l = lastPx.get(mint);
+  return l ? { price: l.price, at: Math.floor(l.at / 1000), src: `harga terakhir ${Math.round((Date.now() - l.at) / 1000)}s lalu (timeout)` } : null;
+}
+/** Caller's position at time t, and his peak before it. */
+function positionAt(ep: Episode, t: number) {
+  let pos = 0, peak = 0;
+  for (const tr of ep.trades) { if (tr.t > t) break; pos += tr.v; peak = Math.max(peak, pos); }
+  return { pos, peak };
+}
+
+function pnl(solIn: number, buyPx: number, sellPx: number) {
+  const tokens = (solIn * (1 - FEE - SLIP)) / buyPx;
+  const solOut = tokens * sellPx * (1 - FEE - SLIP);
+  return { tokens, solOut, net: solOut - solIn - 2 * TX_COST, gross: solIn * (sellPx / buyPx) - solIn };
+}
+
+function plan(history: number[], delay = DELAY) {
+  if (EXIT_AT > 0) {
+    // Fixed-exit rule: sell EXIT_AT s after his first buy (or as soon as he sells).
+    return EXIT_AT <= delay + 5 ? { status: "skip" as const, predicted: NaN, sellOffset: EXIT_AT } : { status: "trade" as const, predicted: NaN, sellOffset: EXIT_AT };
+  }
+  const recent = history.slice(-20);
+  if (recent.length < MIN_HISTORY) return { status: "belajar" as const, predicted: NaN, sellOffset: NaN };
+  const predicted = median(recent);
+  const sellOffset = predicted - LEAD;
+  if (sellOffset <= delay + 5) return { status: "skip" as const, predicted, sellOffset };
+  return { status: "trade" as const, predicted, sellOffset };
+}
+
+if (!existsSync("targets")) mkdirSync("targets");
+const tag = `${W.slice(0, 4)}-${W.slice(-4)}`;
+const exitRule = EXIT_AT > 0 ? `jual +${EXIT_AT}s setelah caller beli, atau segera saat caller jual` : `jual di (prediksi keluar − ${LEAD}s)`;
+const rules = `$${USD}/trade, beli +${DELAY}s setelah caller, ${exitRule}${MODE === "live" && HOLDER_EXTRA > 0 ? ` (${holderTierTxt})` : ""}, fee ${(FEE * 100).toFixed(2)}% + slippage ${(SLIP * 100).toFixed(1)}% per sisi, biaya tx ${TX_COST} SOL`;
+
+// =================== BACKTEST ===================
+async function backtest(maxTx: number) {
+  const sp = await solUsd();
+  const solIn = USD / sp;
+  console.log(`PAPER BACKTEST caller ${W}\n${rules}\nDelay diuji: ${DELAYS.join(", ")} dtk\nSOL = $${sp.toFixed(2)} -> $${USD} = ${solIn.toFixed(4)} SOL\n1) Riwayat caller (${maxTx} tx)…`);
+  const eps = episodes(await walletTrades(maxTx));
+  console.log(`   ${eps.length} token dengan beli pertama di dalam sampel\n2) Simulasi…`);
+  const holds = eps.filter((e) => e.exit !== null).map((e) => e.exit! - e.firstBuy);
+  const pct = (q: number) => fmtDur([...holds].sort((a, b) => a - b)[Math.floor(q * (holds.length - 1))] ?? 0);
+  const md: string[] = [];
+  const summary: string[] = [];
+  md.push(`# Paper backtest: ikuti caller \`${W}\``, "", `Dibuat ${new Date().toISOString().slice(0, 19).replace("T", " ")} UTC · **simulasi, tanpa uang sungguhan** · ${rules.replace(`beli +${DELAY}s`, `beli +${DELAYS.join("/")}s`)} · SOL $${sp.toFixed(2)}`, "");
+  md.push(`Lama caller memegang (beli pertama → keluar total): median ${pct(0.5)} · 25% ${pct(0.25)} · 75% ${pct(0.75)} · ${holds.length} token`, "");
+  const csv: string[] = ["delay_s,token,nama,beli_caller,hold_caller_s,prediksi_s,status,beli_kita,jual_kita,alasan_jual,harga_beli,harga_jual,pnl_sol,pnl_usd,oracle_pnl_usd"];
+  const sections: string[] = [];
+  for (const delay of DELAYS) {
+    const rows: string[] = [];
+    let traded = 0, wins = 0, totNet = 0, totOracle = 0, oracleN = 0, skipped = 0, learning = 0, noPrice = 0, byDump = 0;
+    const pnls: number[] = [];
+    for (const ep of eps) {
+      // Only holds of tokens he had fully exited BEFORE this buy are known at that moment (no look-ahead).
+      const known = eps.filter((e) => e.exit !== null && e.exit < ep.firstBuy).sort((a, b) => a.exit! - b.exit!).map((e) => e.exit! - e.firstBuy);
+      const pl = plan(known, delay);
+      const hold = ep.exit !== null ? ep.exit - ep.firstBuy : null;
+      const nm = await tokenName(ep.mint);
+      let line = `| ${nm ? esc(nm).replace(/\|/g, "/") + " " : ""}[${short(ep.mint)}](https://solscan.io/token/${ep.mint}) | ${hhmmss(ep.firstBuy)} | ${hold !== null ? fmtDur(hold) : "masih pegang"} | ${Number.isNaN(pl.predicted) ? "-" : fmtDur(pl.predicted)} |`;
+      let csvRow = `${delay},${ep.mint},${nm},${hhmmss(ep.firstBuy)},${hold ?? ""},${Number.isNaN(pl.predicted) ? "" : Math.round(pl.predicted)},`;
+      const wantOracle = EXIT_AT === 0 && hold !== null && hold - LEAD > delay + 5;
+      const sigs = pl.status === "trade" || wantOracle ? await tokenSigsSince(ep.mint, ep.firstBuy) : null;
+      // oracle: sell LEAD s before his real exit (impossible live; upper bound only)
+      let oracleUsd: number | null = null;
+      if (sigs && wantOracle) {
+        const b = await priceAt(ep.mint, sigs, ep.firstBuy + delay), s = await priceAt(ep.mint, sigs, ep.exit! - LEAD);
+        if (b && s) { oracleUsd = pnl(solIn, b.price, s.price).net * sp; totOracle += oracleUsd; oracleN++; }
+      }
+      if (pl.status === "belajar") { learning++; line += ` belajar (riwayat ${known.length}/${MIN_HISTORY}) | | | | |`; csvRow += "belajar,,,,,,,"; }
+      else if (pl.status === "skip") { skipped++; line += ` skip: jual terencana +${Math.round(pl.sellOffset)}s ≤ beli +${delay}s | | | | |`; csvRow += "skip,,,,,,,"; }
+      else if (((p) => p.peak > 0 && p.pos <= p.peak * 0.01)(positionAt(ep, ep.firstBuy + delay))) {
+        skipped++; line += ` skip: caller sudah keluar sebelum +${delay}s | | | | |`; csvRow += "skip_caller_keluar,,,,,,,";
+      }
+      else if (!sigs) { noPrice++; line += ` tanpa harga (token terlalu ramai) | | | | |`; csvRow += "tanpa_harga,,,,,,,"; }
+      else {
+        const buyT = ep.firstBuy + delay;
+        const planned = ep.firstBuy + pl.sellOffset;
+        const dump = dumpTime(ep, buyT);
+        const nowS = Math.floor(Date.now() / 1000);
+        let sellT = planned, why = "rencana";
+        if (dump !== null && dump + 1 < planned) { sellT = dump + 1; why = "caller jual"; }
+        if (sellT > nowS) { sellT = nowS; why = "masih terbuka (harga sekarang)"; }
+        const b = await priceAt(ep.mint, sigs, buyT), s = await priceAt(ep.mint, sigs, sellT);
+        if (!b || !s) { noPrice++; line += ` tanpa harga | | | | |`; csvRow += "tanpa_harga,,,,,,,"; }
+        else {
+          const r = pnl(solIn, b.price, s.price);
+          traded++; totNet += r.net; if (r.net > 0) wins++; pnls.push(r.net * sp); if (why === "caller jual") byDump++;
+          line += ` trade | +${delay}s | +${Math.round(sellT - ep.firstBuy)}s (${why}) | ${((s.price / b.price - 1) * 100).toFixed(1)}% | **${(r.net * sp).toFixed(2)}** |`;
+          csvRow += `trade,${hhmmss(buyT)},${hhmmss(sellT)},${why},${b.price},${s.price},${r.net.toFixed(6)},${(r.net * sp).toFixed(3)},`;
+        }
+      }
+      line += ` ${oracleUsd !== null ? oracleUsd.toFixed(2) : "-"} |`;
+      csvRow += oracleUsd !== null ? oracleUsd.toFixed(3) : "";
+      rows.push(line); csv.push(csvRow);
+      process.stdout.write(".");
+    }
+    const best = pnls.length ? Math.max(...pnls).toFixed(2) : "-", worst = pnls.length ? Math.min(...pnls).toFixed(2) : "-";
+    summary.push(`| +${delay}s | ${traded} | ${wins}/${traded} | ${byDump} | **${(totNet * sp).toFixed(2)}** | ${traded ? ((totNet * sp) / traded).toFixed(2) : "-"} | ${best} / ${worst} | ${skipped + learning + noPrice} |${EXIT_AT === 0 ? ` ${totOracle.toFixed(2)} (${oracleN}) |` : ""}`);
+    sections.push(`## Per token: beli +${delay}s`, `| Token | Caller beli | Caller pegang | Prediksi | Status | Kita beli | Kita jual | Harga | PnL USD | Oracle USD |`, "|---|---|---|---|---|---|---|---|---|---|", ...rows, "");
+  }
+  md.push("## Ringkasan", `| Beli setelah caller | Trade | Menang | Keluar karena caller jual | Total PnL USD | Rata-rata/trade | Terbaik / terburuk | Tidak trade |${EXIT_AT === 0 ? " Oracle USD |" : ""}`, `|---|---|---|---|---|---|---|---|${EXIT_AT === 0 ? "---|" : ""}`, ...summary, "");
+  md.push(...sections);
+  md.push("> Harga = harga eksekusi swap nyata terdekat di token (sisi pool). Fill sungguhan bisa lebih buruk (kompetisi bot, priority fee, Jito tip). SOL/USD memakai harga saat ini.");
+  const suffix = EXIT_AT > 0 ? `-exit${EXIT_AT}` : "";
+  writeFileSync(`targets/paper-${tag}-backtest${suffix}.md`, md.join("\n") + "\n");
+  writeFileSync(`targets/paper-${tag}-backtest${suffix}.csv`, csv.join("\n") + "\n");
+  console.log("\n\n" + md.slice(2, 9 + summary.length).join("\n"));
+  console.log(`\nLaporan: targets/paper-${tag}-backtest${suffix}.md (+ .csv)`);
+}
+
+// =================== LIVE (multi-target) ===================
+interface PaperPos { tokens: number; solIn: number; buyPx: number; buySp: number }
+/** "Cicil proporsional" variant: same ideal fills, but sells the same share of our position as the caller sells of his. */
+interface Cicil { total: number; left: number; solIn: number; out: number; sells: number; pending: number; done: boolean; logged: boolean; seen: Set<string>; steps: string[] }
+interface Live { /** ms: our paper buy, and the current planned sell time (for the Telegram clock lines) */ entryMs?: number; sellAt?: number; pos: number; peak: number; firstBuy: number; ourEntry: number | null; peakSinceEntry: number; paper: PaperPos | null; sellTimer: NodeJS.Timeout | null; closed: boolean; holdRecorded: boolean; extended: boolean; /** realistic-model buy (resolves after the network delay) */ real?: Promise<RealBuy>; cicil?: Cicil; /** his last buy of this token (unix s) */ lastBuy?: number; /** ideal PnL in USD once the ideal position is closed (for the cicil comparison) */ idealPnl?: number }
+interface Target {
+  w: string; tag: string; label: string; file: string;
+  history: number[]; sizes: number[]; minUsd: number;
+  state: Map<string, Live>; txs: TxFetcher<RpcTransaction>; lastSig: string | undefined;
+  /** mint -> time (unix s) of his latest sell we saw: a buy read later but made before it is not followed */
+  soldAt: Map<string, number>;
+  realized: number; n: number; wins: number;
+  /** realistic model: its CSV and running totals */
+  rfile: string; rRealized: number; rN: number; rWins: number;
+  /** cicil-proporsional variant: its CSV and running totals */
+  cfile: string; cRealized: number; cN: number; cWins: number;
+}
+/** Which paper record: ideal (main), realistis (network problems), cicil (proportional partial sells). */
+type Variant = "ideal" | "real" | "cicil";
+const VARIANTS: Variant[] = ["ideal", "real", "cicil"];
+const LIVE_HEADER = "waktu,token,nama,aksi,alasan,harga_sol,sol,usd,pnl_usd";
+
+/** Targets: PAPER_WALLETS="addr[:label],addr[:label]" or targets/paper-targets.txt ("addr label" per line, # = comment) or PAPER_WALLET. */
+function liveTargets(): { w: string; label: string }[] {
+  const out: { w: string; label: string }[] = [];
+  const add = (w: string, label?: string) => {
+    w = w.trim();
+    if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(w) || out.some((x) => x.w === w)) return;
+    out.push({ w, label: (label ?? "").trim() || w.slice(0, 4) });
+  };
+  if (process.env.PAPER_WALLETS) for (const e of process.env.PAPER_WALLETS.split(",")) { const [w, l] = e.split(":"); add(w ?? "", l); }
+  else if (existsSync(TARGETS_FILE)) {
+    for (const line of readFileSync(TARGETS_FILE, "utf8").split(/\r?\n/)) {
+      const t = line.replace(/#.*/, "").trim();
+      if (!t) continue;
+      const [w, ...rest] = t.split(/\s+/);
+      add(w ?? "", rest.join(" "));
+    }
+  }
+  if (!out.length) add(W);
+  return out;
+}
+
+/** CSV file of a target's live paper trades (same naming as initTarget). */
+// rank mode reads the files of the running live rule (4-minute exit) unless PAPER_EXIT_AT_SEC says otherwise
+const FILE_EXIT = MODE === "rank" ? Number(process.env.PAPER_EXIT_AT_SEC ?? 240) : EXIT_AT;
+const liveFile = (w: string, v: Variant = "ideal") => `targets/paper-${w.slice(0, 4)}-${w.slice(-4)}-live${FILE_EXIT > 0 ? `-exit${FILE_EXIT}` : ""}${v === "ideal" ? "" : `-${v}`}.csv`;
+/** Local calendar day "YYYY-MM-DD" of a time (the PC's time zone). */
+const localDay = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+
+/**
+ * Daily tier ranking of the targets from their live CSVs: closed paper trades whose SELL fell on that local day.
+ * Tier by return on the money put in: A ≥ +10%, B 0..+10%, C −10..0%, D < −10%.
+ */
+function dailyRanking(list: { w: string; label: string }[], day: string, v: Variant = "ideal"): { text: string; html: string } {
+  const rows = list.map(({ w, label }) => {
+    const r = { label, n: 0, wins: 0, pnl: 0, cost: 0, plan: 0, planN: 0, caller: 0, callerN: 0, best: -Infinity, worst: Infinity };
+    const file = liveFile(w, v);
+    if (!existsSync(file)) return r;
+    for (const line of readFileSync(file, "utf8").split(/\r?\n/).slice(1)) {
+      const c = line.split(","); // the reason column can itself contain commas: locate the fixed columns from both ends
+      const ai = c.findIndex((x, i) => i >= 2 && (x === "BUY" || x === "SELL"));
+      if (ai < 0 || c[ai] !== "SELL" || c.length < ai + 5) continue;
+      const t = new Date(c[0] ?? "");
+      if (Number.isNaN(t.getTime()) || localDay(t) !== day) continue;
+      const pnl = Number(c[c.length - 1]), usdOut = Number(c[c.length - 2]);
+      if (!Number.isFinite(pnl)) continue;
+      const why = c.slice(ai + 1, c.length - 4).join(",");
+      r.n++; r.pnl += pnl; r.cost += USD; if (pnl > 0) r.wins++;
+      r.best = Math.max(r.best, pnl); r.worst = Math.min(r.worst, pnl);
+      if (why.startsWith("caller")) { r.caller += pnl; r.callerN++; } else { r.plan += pnl; r.planN++; }
+    }
+    return r;
+  });
+  const roi = (r: (typeof rows)[number]) => (r.cost > 0 ? (r.pnl / r.cost) * 100 : 0);
+  const tier = (r: (typeof rows)[number]) => (!r.n ? "–" : roi(r) >= 10 ? "A" : roi(r) >= 0 ? "B" : roi(r) >= -10 ? "C" : "D");
+  const icon: Record<string, string> = { A: "🟢", B: "🟡", C: "🟠", D: "🔴", "–": "⚪" };
+  const sorted = [...rows].sort((a, b) => (b.n ? 1 : 0) - (a.n ? 1 : 0) || b.pnl - a.pnl);
+  const sgn = (x: number) => `${x >= 0 ? "+" : "−"}$${Math.abs(x).toFixed(2)}`;
+  const tot = rows.reduce((a, r) => a + r.pnl, 0), totN = rows.reduce((a, r) => a + r.n, 0);
+  const lines = sorted.map((r, i) => r.n
+    ? { t: `${i + 1}. [${r.label}] Tier ${tier(r)} · ${sgn(r.pnl)} (${roi(r).toFixed(1)}%) · ${r.wins}/${r.n} menang · terbaik ${sgn(r.best)} / terburuk ${sgn(r.worst)} · jual otomatis ${sgn(r.plan)} (${r.planN}x) · ikut caller jual ${sgn(r.caller)} (${r.callerN}x)`,
+        h: `${icon[tier(r)]} <b>${i + 1}. [${esc(r.label)}] Tier ${tier(r)}</b> · <b>${sgn(r.pnl)}</b> (${roi(r).toFixed(1)}%)\n   ${r.wins}/${r.n} menang · terbaik ${sgn(r.best)} / terburuk ${sgn(r.worst)}\n   jual otomatis ${sgn(r.plan)} (${r.planN}x) · ikut caller jual ${sgn(r.caller)} (${r.callerN}x)` }
+    : { t: `${i + 1}. [${r.label}] – tidak ada trade`, h: `⚪ ${i + 1}. [${esc(r.label)}] – tidak ada trade` });
+  const head = `RANKING HARIAN ${day} · ${v === "real" ? "REALISTIS 🧪" : v === "cicil" ? "CICIL PROPORSIONAL 🪜" : "IDEAL"} (paper, $${USD}/trade)`, foot = `Total: ${sgn(tot)} dari ${totN} trade · Tier: A ≥ +10% · B 0..+10% · C −10..0% · D < −10%`;
+  return { text: [head, ...lines.map((l) => l.t), foot].join("\n"), html: [`🏆 <b>${head}</b>`, ...lines.map((l) => l.h), `<i>${esc(foot)}</i>`].join("\n") };
+}
+
+async function initTarget(w: string, label: string, sp0: number): Promise<Target> {
+  const tag = `${w.slice(0, 4)}-${w.slice(-4)}`;
+  console.log(`\n[${label}] ${w}\n   belajar dari riwayat (600 tx)…`);
+  const boot = episodes(await walletTrades(600, w));
+  const T: Target = {
+    w, tag, label,
+    file: liveFile(w),
+    history: boot.filter((e) => e.exit !== null).sort((a, b) => a.exit! - b.exit!).map((e) => e.exit! - e.firstBuy),
+    sizes: [], minUsd: MIN_FIXED ?? 50,
+    state: new Map(), soldAt: new Map(), lastSig: undefined,
+    txs: new TxFetcher((sig) => { useRpc(`tx-${label}`); return provider.getTransaction(sig); }, {
+      onFail: (sig, i) => console.log(`[${label}] [peringatan] transaksi ${short(sig)} ${i.final ? "GAGAL dibaca, menyerah" : "belum bisa dibaca, dicoba lagi"} (${i.tries}x): ${i.reason.slice(0, 120)}`),
+      onRecover: (sig, i) => console.log(`[${label}] transaksi ${short(sig)} terbaca setelah ${i.tries}x coba (${(i.ms / 1000).toFixed(1)}s)`),
+    }),
+    realized: 0, n: 0, wins: 0,
+    rfile: liveFile(w, "real"), rRealized: 0, rN: 0, rWins: 0,
+    cfile: liveFile(w, "cicil"), cRealized: 0, cN: 0, cWins: 0,
+  };
+  for (const ep of boot) {
+    const f = ep.trades[0];
+    if (f && f.pre === 0) T.sizes.push(Math.max(0, -f.stable) + Math.max(0, -f.sol) * sp0);
+    // tokens already in his history are not "new": a later buy there must not trigger a paper buy
+    let pos = 0, peak = 0, lastBuy = 0;
+    for (const tr of ep.trades) { pos += tr.v; peak = Math.max(peak, pos); if (tr.v > 0) lastBuy = Math.max(lastBuy, tr.t); }
+    T.state.set(ep.mint, { pos, peak, firstBuy: ep.firstBuy, ourEntry: null, peakSinceEntry: 0, paper: null, sellTimer: null, closed: true, holdRecorded: true, extended: false, lastBuy });
+  }
+  updateMin(T);
+  const real = T.sizes.filter((x) => x >= 5);
+  console.log(`   ${T.history.length} hold · median ${fmtDur(median(T.history.slice(-20)))} · minimal beli $${T.minUsd.toFixed(0)} ${MIN_FIXED !== null ? "(tetap)" : `(otomatis ${Math.round(MIN_AUTO_PCT * 100)}% dari median $${median(real).toFixed(0)}, ${real.length} token)`}`);
+  if (!existsSync(T.file)) appendFileSync(T.file, LIVE_HEADER + "\n");
+  if (!existsSync(T.rfile)) appendFileSync(T.rfile, LIVE_HEADER + "\n");
+  if (!existsSync(T.cfile)) appendFileSync(T.cfile, LIVE_HEADER + "\n");
+  else { // migrate an older file without the nama column
+    const lines = readFileSync(T.file, "utf8").split(/\r?\n/).filter(Boolean);
+    if (lines[0] !== LIVE_HEADER && !lines[0]!.includes(",nama,")) {
+      const rowsOld = lines.slice(1).map((l) => l.split(","));
+      for (const r of rowsOld) if (r[1]) await tokenName(r[1]);
+      writeFileSync(T.file, [LIVE_HEADER, ...rowsOld.map((r) => [r[0], r[1], names.get(r[1] ?? "") ?? "", ...r.slice(2)].join(","))].join("\n") + "\n");
+    }
+  }
+  const first = await provider.getSignatures(w, { limit: 1 });
+  T.lastSig = first[0]?.signature;
+  if (T.lastSig) T.txs.markDone(T.lastSig);
+  return T;
+}
+function updateMin(T: Target) {
+  if (MIN_FIXED !== null) return;
+  const real = T.sizes.filter((x) => x >= 5).slice(-30); // ignore dust/bait and token-to-token swaps
+  if (real.length >= 3) T.minUsd = median(real) * MIN_AUTO_PCT;
+}
+
+async function live(minutes: number) {
+  const sp0 = await solUsd();
+  const list = liveTargets();
+  console.log(`PAPER LIVE · ${list.length} target\n${rules}\n${realRules}\nCICIL: dicatat berdampingan · tiap caller jual X% posisinya, kita jual X% sisa kita (≥ 90% = semua) · sisa dijual saat jual otomatis (240 dtk + holder)\nSOL = $${sp0.toFixed(2)}${tg ? " · alert Telegram aktif" : ""}\naturan: token yang pernah dia beli diikuti lagi hanya jika dia tidak membelinya dalam ${+(REBUY_SEC / 3600).toFixed(2)} jam terakhir (dan kita tidak sedang pegang / membelinya < ${+(REBUY_SEC / 3600).toFixed(2)} jam lalu, termasuk lewat target lain)`);
+  const targets: Target[] = [];
+  for (const x of list) targets.push(await initTarget(x.w, x.label, sp0));
+  const byWallet = new Map(targets.map((T) => [T.w, T]));
+  /** mint -> label of the target whose buy we followed (one paper position per token across all targets) */
+  const owned = new Map<string, { label: string; at: number }>();
+  /** True while we hold (or are about to buy) a paper position of this state. */
+  const busy = (s: Live | undefined) => !!s && (s.paper ? !s.closed || (!!s.cicil && !s.cicil.done) : !s.closed && Date.now() / 1000 - s.firstBuy < 60);
+  /** A token he already has a state for is a new signal again once his last buy is REBUY_SEC old and we hold nothing. */
+  const canReopen = (s: Live, ts: number) => !busy(s) && ts - (s.lastBuy ?? s.firstBuy) >= REBUY_SEC;
+  let realized = 0, n = 0, wins = 0;
+  let rRealized = 0, rN = 0, rWins = 0;
+  let cRealized = 0, cN = 0, cWins = 0;
+  /** Adds one closed trade to the persistent goal; announces the first time a variant reaches it. */
+  const goalAdd = (v: "ideal" | "real" | "cicil", pnl: number) => {
+    if (v === "ideal") { goal.ideal += pnl; goal.n++; if (pnl > 0) goal.wins++; }
+    else if (v === "real") { goal.real += pnl; goal.rN++; }
+    else { goal.cicil += pnl; goal.cN++; }
+    const hit = (k: "reachedIdeal" | "reachedReal", val: number, nm: string) => {
+      if (goal[k] || val < goal.goalUsd) return;
+      goal[k] = new Date().toISOString();
+      say(`🎉 TARGET $${goal.goalUsd} TERCAPAI (${nm}): ${usdSigned(val)} sejak ${goal.since.slice(0, 16)}`,
+        `🎉 <b>TARGET $${goal.goalUsd} TERCAPAI · ${nm.toUpperCase()}</b>\n💰 ${usdSigned(val)} dari ${goal.n} trade\n📅 Sejak ${esc(goal.since.slice(0, 16).replace("T", " "))} UTC\n${goalLine()}\n<i>Ketik /target reset untuk mulai target baru.</i>`);
+    };
+    hit("reachedIdeal", goal.ideal, "ideal"); hit("reachedReal", goal.real, "realistis");
+    try { saveGoal(); } catch (e) { console.log(`[target] gagal simpan: ${(e as Error).message}`); }
+  };
+
+  const say = (text: string, html?: string) => { console.log(text); tg?.broadcast(html ?? text); };
+  const pre = (T: Target) => `[${T.label}]`;
+  const tpre = (T: Target) => `<b>[${esc(T.label)}]</b>`;
+  const rlog = (T: Target, mint: string, action: string, why: string, price: number, sol: number, usd: number, pnlUsd: number | "") =>
+    appendFileSync(T.rfile, `${new Date().toISOString()},${mint},${names.get(mint) ?? ""},${action},${why},${price},${sol.toFixed(6)},${usd.toFixed(3)},${pnlUsd === "" ? "" : pnlUsd.toFixed(3)}\n`);
+  const clog = (T: Target, mint: string, action: string, why: string, price: number, sol: number, usd: number, pnlUsd: number | "") =>
+    appendFileSync(T.cfile, `${new Date().toISOString()},${mint},${names.get(mint) ?? ""},${action},${why},${price},${sol.toFixed(6)},${usd.toFixed(3)},${pnlUsd === "" ? "" : pnlUsd.toFixed(3)}\n`);
+  const log = (T: Target, mint: string, action: string, why: string, price: number, sol: number, usd: number, pnlUsd: number | "") =>
+    appendFileSync(T.file, `${new Date().toISOString()},${mint},${names.get(mint) ?? ""},${action},${why},${price},${sol.toFixed(6)},${usd.toFixed(3)},${pnlUsd === "" ? "" : pnlUsd.toFixed(3)}\n`);
+
+  /**
+   * Price right after the target's last Pump.fun trade, from the TradeEvent (virtual reserves).
+   * The RPC node can lag a fraction of a second at "processed", so a fresh event price bounds our fill:
+   * we cannot buy cheaper than right after his buy, nor sell higher than right after his sell.
+   */
+  const evPx = new Map<string, { px: number; at: number }>();
+  const freshHint = (mint: string) => { const h = evPx.get(mint); return h && Date.now() - h.at < 3000 ? h.px : null; };
+  /** Realistic buy: lands after the network delay, may fail or be rejected by the slippage limit. */
+  const realEntry = async (T: Target, mint: string, decPx: number, sp: number): Promise<RealBuy> => {
+    const t0 = Date.now();
+    await sleep(REAL.latBuy);
+    const feeSol = REAL.prio + REAL.base;
+    if (Math.random() < REAL.fail) return { ok: false, why: "tx tidak masuk blok", feeSol };
+    const q = await withTimeout(latestPrice(mint), 10_000);
+    let px = q?.price ?? decPx;
+    const h = freshHint(mint);
+    if (h !== null && h > px) px = h;
+    if (px > decPx * (1 + REAL.slipTol)) return { ok: false, why: `slippage > ${Math.round(REAL.slipTol * 100)}% (harga sudah naik ${pctSigned((px / decPx - 1) * 100)})`, feeSol };
+    const solIn = USD / sp, mev = Math.random() * REAL.mev;
+    const tokens = (solIn * (1 - FEE - REAL.impact - mev)) / px;
+    const latS = (Date.now() - t0) / 1000;
+    rlog(T, mint, "BUY", `+${latS.toFixed(1)}s`, px, solIn, USD, "");
+    return { ok: true, tokens, solIn, px, feeSol, latS };
+  };
+  /** Realistic sell: re-sent until it lands (failed attempts still pay the fee); returns console text + Telegram lines. */
+  const realExit = async (T: Target, st: Live, mint: string, why: string, idealPx: number, sp: number) => {
+    const rb = st.real ? await st.real : null;
+    if (!rb) return { text: "realistis: -", html: "🧪 <b>Realistis:</b> –" };
+    const tally = (pnl: number) => { T.rRealized += pnl; T.rN++; if (pnl > 0) T.rWins++; rRealized += pnl; rN++; if (pnl > 0) rWins++; goalAdd("real", pnl); };
+    const totals = () => `🧪 [${esc(T.label)}] realistis: <b>${usdSigned(T.rRealized)}</b> (${T.rWins}/${T.rN}) · semua: <b>${usdSigned(rRealized)}</b> (${rWins}/${rN})`;
+    if (!rb.ok) { // the buy never went through: only the fee is lost
+      const pnl = -rb.feeSol * sp;
+      tally(pnl);
+      rlog(T, mint, "SELL", `beli gagal: ${rb.why}`, 0, 0, 0, pnl);
+      return { text: `realistis: beli gagal (${rb.why}) ${usdSigned(pnl)}`, html: `🧪 <b>Realistis:</b> beli GAGAL (${esc(rb.why)}) · rugi fee ${usdSigned(pnl)}\n${totals()}` };
+    }
+    const t0 = Date.now();
+    let fees = 0, tries = 0, px = idealPx;
+    for (tries = 1; tries <= REAL.maxSellTries; tries++) {
+      await sleep(REAL.latSell);
+      fees += REAL.prio + REAL.base;
+      if (tries < REAL.maxSellTries && Math.random() < REAL.fail) continue; // dropped: send again
+      const q = await withTimeout(latestPrice(mint), 10_000);
+      if (q) px = q.price;
+      const h = freshHint(mint);
+      if (h !== null && h < px) px = h;
+      break;
+    }
+    const mev = Math.random() * REAL.mev;
+    const solOut = rb.tokens * px * (1 - FEE - REAL.impact - mev);
+    const pnl = (solOut - rb.solIn - rb.feeSol - fees) * sp;
+    tally(pnl);
+    rlog(T, mint, "SELL", `${why} · kirim ${tries}x`, px, solOut, solOut * sp, pnl);
+    const lateS = ((Date.now() - t0) / 1000).toFixed(1), feeUsd = (rb.feeSol + fees) * sp, chg = (px / rb.px - 1) * 100;
+    return {
+      text: `realistis: ${pctSigned(chg)} PnL ${usdSigned(pnl)} (beli telat ${rb.latS.toFixed(1)}s, jual telat ${lateS}s, ${tries}x kirim, fee $${feeUsd.toFixed(2)})`,
+      html: [
+        `🧪 <b>Realistis:</b> ${pctSigned(chg)} · PnL <b>${usdSigned(pnl)}</b>`,
+        `   entry ${tgPx(mint, rb.px, sp)} → out ${tgPx(mint, px, sp)}`,
+        `   telat beli ${rb.latS.toFixed(1)} dtk · telat jual ${lateS} dtk${tries > 1 ? ` (${tries}x kirim tx)` : ""} · fee jaringan $${feeUsd.toFixed(2)}`,
+        totals(),
+      ].join("\n"),
+    };
+  };
+  /**
+   * Cicil proporsional: sell share `frIn` of what is left (≥ 90% = everything). `key` (the caller's tx signature)
+   * keeps the fast and the confirmed path from counting the same sell twice. Partial sells are logged as "SEBAGIAN"
+   * rows; the closing "SELL" row carries the total PnL (the daily ranking reads only BUY/SELL rows).
+   */
+  const cicilSell = async (T: Target, mint: string, frIn: number, key: string | null, why: string) => {
+    const st = T.state.get(mint), c = st?.cicil;
+    if (!st?.paper || !c || c.done) return;
+    if (key) { if (c.seen.has(key)) return; c.seen.add(key); }
+    const fr = frIn >= 0.9 ? 1 : Math.min(1, frIn);
+    if (!(fr > 0)) return;
+    if (key && fr < 1 && frIn >= 0.01) { // the caller sold part of his bag while we hold: say so, and what each variant does
+      const idealSells = !st.closed && (frIn >= 0.1 || st.extended);
+      const idealTxt = st.closed ? "sudah terjual" : idealSells ? `ikut jual semua${frIn < 0.1 ? " (sedang perpanjangan)" : ""}` : `tetap pegang (jual dia < 10%)${st.sellAt ? ` · jual otomatis jam ${clock(st.sellAt)}` : ""}`;
+      say(`${pre(T)} CALLER JUAL SEBAGIAN ${label(mint)}: ${Math.round(frIn * 100)}% posisinya · ideal ${idealTxt} · cicil jual ${Math.round(fr * 100)}% sisa`,
+        `${tgHead("✂️", T.label, "CALLER JUAL SEBAGIAN")}\n${tgTokShort(mint)}\n📤 Dia jual <b>${Math.round(frIn * 100)}%</b> posisinya · 🕐 ${clock(Date.now())} ${TZ_LBL}\n• Ideal: ${esc(idealTxt)}\n• Cicil: jual ${Math.round(fr * 100)}% sisa → sisa ${Math.round(((c.left - c.left * fr) / c.total) * 100)}%`);
+    }
+    const amt = fr === 1 ? c.left : c.left * fr, shareOfStart = amt / c.total;
+    c.left -= amt; c.sells++; c.pending++;
+    if (fr === 1) c.done = true;
+    const p = await priceOrLast(mint, 20_000);
+    const sp = (await withTimeout(solUsd(), 6000)) ?? sp0;
+    let px = p?.price ?? st.paper.buyPx, src = p?.src ?? "harga beli (tidak ada harga)";
+    const hs = freshHint(mint);
+    if (hs !== null && hs < px) { px = hs; src += "+event"; }
+    const solOut = amt * px * (1 - FEE - SLIP);
+    c.out += solOut;
+    const chg = (px / st.paper.buyPx - 1) * 100;
+    c.steps.push(`${Math.round(shareOfStart * 100)}% @ ${pctSigned(chg)}`);
+    clog(T, mint, "SEBAGIAN", `${why} (${Math.round(fr * 100)}% sisa)`, px, solOut, solOut * sp, "");
+    console.log(`${pre(T)} CICIL ${label(mint)}: jual ${Math.round(fr * 100)}% sisa (${Math.round(shareOfStart * 100)}% posisi awal) · ${why} · ${pctSigned(chg)} [${src}] · sisa ${Math.round((c.left / c.total) * 100)}%`);
+    c.pending--;
+    if (!c.done || c.pending > 0 || c.logged) return;
+    c.logged = true;
+    const net = c.out - c.solIn - (1 + c.sells) * TX_COST, pnl = net * sp;
+    T.cRealized += pnl; T.cN++; if (pnl > 0) T.cWins++; goalAdd("cicil", pnl);
+    cRealized += pnl; cN++; if (pnl > 0) cWins++;
+    clog(T, mint, "SELL", `${why} · cicil ${c.sells}x`, px, c.out, c.out * sp, pnl);
+    const vsIdeal = st.idealPnl !== undefined ? ` · ideal ${usdSigned(st.idealPnl)} → selisih ${usdSigned(pnl - st.idealPnl)}` : "";
+    say(`${pre(T)} CICIL SELESAI ${label(mint)}: ${c.sells}x jual (${c.steps.join(", ")}) · PnL ${usdSigned(pnl)}${vsIdeal} · cicil [${T.label}] ${usdSigned(T.cRealized)} (${T.cWins}/${T.cN}) · semua ${usdSigned(cRealized)} (${cWins}/${cN})`,
+      [
+        tgHead("🪜", T.label, `CICIL SELESAI · ${pnl > 0 ? "UNTUNG" : "RUGI"}`),
+        tgTokShort(mint),
+        `🪜 ${c.sells}x jual: ${esc(c.steps.join(" · "))}`,
+        `💵 PnL cicil: <b>${usdSigned(pnl)}</b>${st.idealPnl !== undefined ? ` · ideal ${usdSigned(st.idealPnl)} (selisih <b>${usdSigned(pnl - st.idealPnl)}</b>)` : ""}`,
+        `🪜 [${esc(T.label)}] cicil: <b>${usdSigned(T.cRealized)}</b> (${T.cWins}/${T.cN}) · semua: <b>${usdSigned(cRealized)}</b> (${cWins}/${cN})`,
+      ].join("\n"));
+  };
+  const paperSell = async (T: Target, mint: string, why: string) => {
+    const st = T.state.get(mint);
+    if (!st?.paper || st.closed) return;
+    st.closed = true;
+    if (st.sellTimer && (!st.cicil || st.cicil.done)) clearTimeout(st.sellTimer); // the planned sell still closes the cicil variant
+    const p = await priceOrLast(mint, 20_000); // never wait forever: the position must always be closed and recorded
+    const sp = (await withTimeout(solUsd(), 6000)) ?? sp0;
+    if (!p) { say(`${pre(T)} PAPER SELL ${label(mint)} gagal: harga tidak tersedia`, `${tgHead("⚠️", T.label, "PAPER SELL GAGAL")}\n${tgTokShort(mint)}\nHarga tidak tersedia`); return; }
+    const hs = freshHint(mint);
+    if (hs !== null && hs < p.price) { p.price = hs; p.src += "+event"; }
+    const solOut = st.paper.tokens * p.price * (1 - FEE - SLIP);
+    const net = solOut - st.paper.solIn - 2 * TX_COST;
+    realized += net * sp; n++; if (net > 0) wins++;
+    T.realized += net * sp; T.n++; if (net > 0) T.wins++;
+    goalAdd("ideal", net * sp);
+    log(T, mint, "SELL", why, p.price, solOut, solOut * sp, net * sp);
+    st.idealPnl = net * sp;
+    const rr = await realExit(T, st, mint, why, p.price, sp);
+    const chg = ((p.price / st.paper.buyPx - 1) * 100).toFixed(1);
+    const entry = fmtPx(mint, st.paper.buyPx, st.paper.buySp), exit = fmtPx(mint, p.price, sp);
+    say(
+      `${pre(T)} PAPER SELL ${label(mint)} (${why}) entry ${entry} → out ${exit} [${p.src}] · ${chg}% · PnL ${(net * sp).toFixed(2)} USD · target ${T.realized.toFixed(2)} USD (${T.wins}/${T.n}) · total ${realized.toFixed(2)} USD (${wins}/${n} menang) || ${rr.text}`,
+      [
+        tgHead(net > 0 ? "✅" : "🔻", T.label, `PAPER SELL · ${net > 0 ? "UNTUNG" : "RUGI"}`),
+        tgTok(mint),
+        whyTxt(why),
+        "",
+        `📍 Entry: ${tgPx(mint, st.paper.buyPx, st.paper.buySp)}`,
+        `🏁 Out: ${tgPx(mint, p.price, sp)}`,
+        `${net > 0 ? "📈" : "📉"} Harga <b>${pctSigned(Number(chg))}</b> · PnL <b>${usdSigned(net * sp)}</b>`,
+        `🕐 Masuk <b>${st.entryMs ? clock(st.entryMs) : "?"}</b> → Keluar <b>${clock(Date.now())}</b> ${TZ_LBL} · ⏱ ${holdTxt(st.entryMs ? (Date.now() - st.entryMs) / 1000 : 0)}`,
+        "",
+        `🎯 [${esc(T.label)}]: <b>${usdSigned(T.realized)}</b> (${T.wins}/${T.n} menang)`,
+        `🧮 Semua target (sesi ini): <b>${usdSigned(realized)}</b> (${wins}/${n} menang)`,
+        goalLine(),
+        "",
+        rr.html,
+        tgLinks(mint),
+      ].join("\n"),
+    );
+  };
+
+  /** First buy of a token by target T: filter, announce, schedule the paper buy and the planned sell. */
+  const startNew = (T: Target, t0: Trade, lagTxt: string, prev?: Live): Live => {
+    let t = t0;
+    const st: Live = { pos: prev?.pos ?? 0, peak: Math.max(0, prev?.pos ?? 0), firstBuy: t.t, ourEntry: null, peakSinceEntry: 0, paper: null, sellTimer: null, closed: false, holdRecorded: false, extended: false, lastBuy: t.t };
+    const prevBuy = prev ? prev.lastBuy ?? prev.firstBuy : null, info: { note?: string } = {};
+    const lateS = Date.now() / 1000 - t.t;
+    const lateSkip = (T.soldAt.get(t.mint) ?? 0) >= t.t ? "dia sudah jual token ini sebelum belinya terbaca"
+      : lateS > MAX_LATE ? `terbaca terlambat (${fmtDur(lateS)} setelah dia beli, maksimal ${MAX_LATE}s)` : null;
+    T.state.set(t.mint, st);
+    const pl = plan(T.history);
+    const msg = pl.status === "trade"
+      ? `beli paper +${DELAY}s, jual paper +${Math.round(pl.sellOffset)}s ${EXIT_AT > 0 ? "atau segera saat caller jual" : `(prediksi caller keluar ${fmtDur(pl.predicted)})`}`
+      : pl.status === "skip" ? `SKIP: prediksi keluar ${fmtDur(pl.predicted)} → jual +${Math.round(pl.sellOffset)}s tidak sempat` : `belajar (${T.history.length}/${MIN_HISTORY})`;
+    const tm = t.mint, at = hhmmss(t.t);
+    let sol0 = Math.abs(t.stable) >= 0.01 ? `${(-t.stable).toFixed(2)} USDC/USDT` : `${(-t.sol).toFixed(3)} SOL`;
+    void (async () => {
+      const nm = await tokenName(tm);
+      const spN = await solUsd().catch(() => sp0);
+      let skip = await skipReason(t, nm, spN, T.minUsd, T.w, prevBuy, info);
+      // The fast path only sees the curve's quote amount (SOL). A buy paid in USDC/USDT (routed through Jupiter,
+      // or a curve quoted in another token) looks like ~0 SOL there: read the confirmed tx for the real size.
+      if (skip?.startsWith("nominal kecil") && t.slot === 0) {
+        for (let i = 0; i < 6; i++) {
+          useRpc("nominal-ulang");
+          const tx = await provider.getTransaction(t.sig).catch(() => null);
+          const real = tx ? tradesOf(tx, t.sig, T.w).find((x) => x.mint === tm && x.v > 0) : undefined;
+          if (real) { t = real; sol0 = Math.abs(t.stable) >= 0.01 ? `${(-t.stable).toFixed(2)} USDC/USDT` : `${(-t.sol).toFixed(3)} SOL`; skip = await skipReason(t, nm, spN, T.minUsd, T.w, prevBuy, info); break; }
+          await new Promise((r) => setTimeout(r, 700));
+        }
+      }
+      skip ??= lateSkip;
+      if (t.pre === 0) { T.sizes.push(Math.max(0, -t.stable) + Math.max(0, -t.sol) * spN); updateMin(T); } // keep the automatic minimum current
+      const nmTxt = nm ? nm + " " : "";
+      const paidUsd = Math.max(0, -t.stable) + Math.max(0, -t.sol) * spN;
+      const paidHtml = `💵 Dia beli: <b>${sol0}</b>${paidUsd >= 0.01 && Math.abs(t.stable) < 0.01 ? ` (≈ $${paidUsd.toFixed(0)})` : ""}`;
+      if (skip) {
+        say(`${at} ${pre(T)} caller beli ${nmTxt}${tm} ${sol0} → SKIP: ${skip}`,
+          `${tgHead("🚫", T.label, "SKIP")}\n${tgTok(tm)}\n${paidHtml}\n❕ ${esc(skip)}`);
+        return;
+      }
+      const own = owned.get(tm), oT = own ? targets.find((x) => x.label === own.label) : undefined;
+      if (own && (busy(oT?.state.get(tm)) || Date.now() / 1000 - own.at < REBUY_SEC)) {
+        const other = own.label, same = other === T.label;
+        say(`${at} ${pre(T)} caller beli ${nmTxt}${tm} ${sol0} → sudah dibeli lewat [${other}] ${fmtDur(Date.now() / 1000 - own.at)} lalu, tidak beli lagi${same ? "" : " (sinyal: 2 target beli token ini)"}`,
+          `${tgHead("🔁", T.label, same ? "SUDAH DIBELI" : "SINYAL GANDA")}\n${tgTok(tm)}\n${paidHtml}\n${same ? "" : "⚡ Lebih dari 1 target membeli token ini\n"}✋ Sudah dibeli lewat <b>[${esc(other)}]</b> ${esc(fmtDur(Date.now() / 1000 - own.at))} lalu → tidak beli lagi\n${tgLinks(tm)}`);
+        return;
+      }
+      if (info.note) lagTxt += ` · ${info.note}`;
+      if (pl.status !== "trade") {
+        say(`${at} ${pre(T)} CALLER BELI TOKEN BARU ${nmTxt}${tm} ${sol0}${lagTxt} → ${msg}`);
+        return;
+      }
+      owned.set(tm, { label: T.label, at: Date.now() / 1000 }); // reserve the token for this target right away
+      say(`${at} ${pre(T)} CALLER BELI TOKEN BARU ${nmTxt}${tm} ${sol0}${lagTxt} → ${msg}`,
+        [
+          tgHead("👀", T.label, "CALLER BELI TOKEN BARU"),
+          tgTok(tm),
+          paidHtml,
+          ...(lagTxt.trim() ? [`⚡ Terdeteksi ${esc(lagTxt.trim().replace(/^\(|\)$/g, ""))}`] : []),
+          `📋 Beli paper ${DELAY > 0 ? `+${DELAY} dtk` : "sekarang"} → ${EXIT_AT > 0 ? `jual otomatis ${Math.round(pl.sellOffset / 60)} mnt atau saat caller jual` : `jual +${Math.round(pl.sellOffset)} dtk`}`,
+          tgLinks(tm),
+        ].join("\n"));
+      const s = st, mint = tm;
+      setTimeout(async () => {
+        const gone = () => s.closed || (s.peak > 0 && s.pos <= s.peak * 0.01);
+        const cancelHtml = () => `${tgHead("⛔", T.label, "PAPER BUY BATAL")}\n${tgTokShort(mint)}\nCaller sudah jual sebelum kita beli`;
+        if (gone()) { say(`${pre(T)} PAPER BUY ${label(mint)} dibatalkan: caller sudah jual sebelum kita beli`, cancelHtml()); return; }
+        const p = await withTimeout(latestPrice(mint), 20_000);
+        const sp = (await withTimeout(solUsd(), 6000)) ?? sp0;
+        if (!p) { say(`${pre(T)} PAPER BUY ${label(mint)} gagal: harga tidak tersedia`, `${tgHead("⚠️", T.label, "PAPER BUY GAGAL")}\n${tgTokShort(mint)}\nHarga tidak tersedia`); return; }
+        const hb = freshHint(mint);
+        if (hb !== null && hb > p.price) { p.price = hb; p.src += "+event"; }
+        if (gone()) { say(`${pre(T)} PAPER BUY ${label(mint)} dibatalkan: caller sudah jual sebelum kita beli`, cancelHtml()); return; }
+        const solIn = USD / sp;
+        s.paper = { tokens: (solIn * (1 - FEE - SLIP)) / p.price, solIn, buyPx: p.price, buySp: sp };
+        s.real = realEntry(T, mint, p.price, sp);
+        s.cicil = { total: s.paper.tokens, left: s.paper.tokens, solIn, out: 0, sells: 0, pending: 0, done: false, logged: false, seen: new Set(), steps: [] };
+        s.ourEntry = Math.floor(Date.now() / 1000); s.peakSinceEntry = s.pos; s.entryMs = Date.now();
+        const sellIn = Math.max(0, (s.firstBuy + pl.sellOffset) * 1000 - Date.now());
+        s.sellAt = Date.now() + sellIn;
+        log(T, mint, "BUY", `+${DELAY}s`, p.price, solIn, USD, "");
+        const h0 = await holderCount(mint);
+        const hTxt = h0 !== null ? `${h0} holder` : "holder ?";
+        const rb = await s.real;
+        const realBuyHtml = rb.ok
+          ? `🧪 Realistis: entry ${tgPx(mint, rb.px, sp)} (${pctSigned((rb.px / p.price - 1) * 100)} vs ideal, masuk ${rb.latS.toFixed(1)} dtk)`
+          : `🧪 Realistis: beli <b>GAGAL</b> (${esc(rb.why)})`;
+        console.log(`${pre(T)} realistis beli ${label(mint)}: ${rb.ok ? `entry ${rb.px.toExponential(3)} (+${rb.latS.toFixed(1)}s)` : `GAGAL ${rb.why}`}`);
+        say(`${pre(T)} PAPER BUY  ${label(mint)} $${USD} (${solIn.toFixed(4)} SOL) entry ${fmtPx(mint, p.price, sp)} [${p.src}] · ${hTxt} · jual terencana dalam ${Math.round(sellIn / 1000)} dtk`,
+          [
+            tgHead("🛒", T.label, "PAPER BUY"),
+            tgTok(mint),
+            `💰 Modal: <b>$${USD}</b> (${solIn.toFixed(4)} SOL)`,
+            `📍 Entry: ${tgPx(mint, p.price, sp)}`,
+            realBuyHtml,
+            `👥 ${h0 !== null ? `<b>${h0}</b> holder` : "holder ?"}${h0 !== null && HOLDER_EXTRA > 0 && holderExtra(h0) ? ` → kalau tetap begini, jual ditunda +${Math.round(holderExtra(h0)![1] / 60)} mnt` : ""}`,
+            `🕐 Masuk <b>${clock(s.entryMs)}</b> ${TZ_LBL}`,
+            `⏰ Jual otomatis jam <b>${clock(s.sellAt)}</b> (${Math.round(sellIn / 1000)} dtk lagi) atau saat caller jual`,
+            ...(HOLDER_EXTRA > 0 ? [`<i>Perpanjangan: ${esc(holderTierTxt.replace(/ jika holder /g, " "))}</i>`] : []),
+          ].join("\n"));
+        const sellAll = (why: string) => { void paperSell(T, mint, why); void cicilSell(T, mint, 1, null, why); };
+        const cicilOpen = () => !!s.cicil && !s.cicil.done;
+        const planned = async () => {
+          if (s.closed && !cicilOpen()) return;
+          if (HOLDER_EXTRA > 0 && !s.extended) {
+            const h = await holderCount(mint);
+            const tier = h !== null ? holderExtra(h) : null;
+            if (h !== null && tier && (!s.closed || cicilOpen())) {
+              s.extended = true;
+              const [min, sec] = tier, cond = min === HOLDER_MIN + 1 ? `> ${HOLDER_MIN}` : `≥ ${min}`, mnt = Math.round(sec / 60);
+              const only = s.closed ? " (sisa cicil)" : "";
+              s.sellAt = Date.now() + sec * 1000;
+              say(`${pre(T)} PAPER HOLD${only} ${label(mint)}: ${h} holder (${cond}) → jual ditunda ${mnt} mnt (jam ${clock(s.sellAt)} ${TZ_LBL})`,
+                `${tgHead("⏳", T.label, `PAPER HOLD${only}`)}\n${tgTokShort(mint)}\n👥 <b>${h}</b> holder (${esc(cond)}) → jual ditunda <b>${mnt} menit</b>\n🕐 Masuk ${s.entryMs ? clock(s.entryMs) : "?"} · ⏰ jual otomatis jam <b>${clock(s.sellAt)}</b> ${TZ_LBL}\n🏃 Selama perpanjangan: caller jual berapa pun → kita ikut jual semua`);
+              s.sellTimer = setTimeout(() => sellAll(`rencana +${mnt} mnt (holder ${cond})`), sec * 1000);
+              return;
+            }
+          }
+          sellAll("rencana");
+        };
+        s.sellTimer = setTimeout(() => void planned(), sellIn);
+        if (s.pos <= s.peakSinceEntry * 0.1 && s.peakSinceEntry > 0) sellAll("caller sudah keluar");
+      }, Math.max(0, (t.t + DELAY) * 1000 - Date.now()));
+    })();
+    return st;
+  };
+
+  /** Confirmed path: a parsed trade of target T (position tracking + fallback for non-Pump.fun buys). */
+  const onTrade = (T: Target, t: Trade) => {
+    let st = T.state.get(t.mint);
+    if (t.v < 0) T.soldAt.set(t.mint, Math.max(T.soldAt.get(t.mint) ?? 0, t.t));
+    if (t.v > 0 && (!st || canReopen(st, t.t))) st = startNew(T, t, ` (via confirmed, ${Math.max(0, Date.now() / 1000 - t.t).toFixed(1)}s setelah tx dia)`, st);
+    else if (st && t.v > 0) st.lastBuy = Math.max(st.lastBuy ?? 0, t.t);
+    if (!st) return; // a sell of a token bought before we started
+    st.pos += t.v; st.peak = Math.max(st.peak, st.pos);
+    if (st.ourEntry !== null) {
+      st.peakSinceEntry = Math.max(st.peakSinceEntry, st.pos - Math.min(0, t.v));
+      const prev = st.pos - t.v;
+      if (EXIT_AT > 0 && t.v < 0 && prev > 0) void cicilSell(T, t.mint, -t.v / prev, t.sig, "caller jual"); // every sell, even small ones
+      if (EXIT_AT > 0 && t.v < 0 && prev > 0 && (-t.v >= prev * 0.1 || st.extended)) void paperSell(T, t.mint, -t.v < prev * 0.1 ? "caller jual (saat perpanjangan)" : "caller jual");
+      else if (t.v < 0 && st.pos <= st.peakSinceEntry * 0.1) setTimeout(() => void paperSell(T, t.mint, "caller dump"), 1000);
+    }
+    if (t.v < 0 && st.pos <= st.peak * 0.01 && !st.holdRecorded) {
+      st.holdRecorded = true; // the state is kept, so a re-entry into the same token is not treated as a new token
+      const hold = t.t - st.firstBuy;
+      T.history.push(hold);
+      console.log(`${pre(T)} caller keluar total dari ${label(t.mint)} setelah ${fmtDur(hold)} (median baru ${fmtDur(median(T.history.slice(-20)))})`);
+    }
+  };
+  /** False only for txs whose logs show nothing but token/system bookkeeping (no DEX instruction at all). */
+  const BORING_IX = new Set(["InitializeAccount", "InitializeAccount2", "InitializeAccount3", "GetAccountDataSize", "InitializeImmutableOwner", "Transfer", "TransferChecked", "CloseAccount", "SyncNative", "Create", "CreateIdempotent", "Approve", "Revoke", "MintTo", "Burn", "BurnChecked", "SetComputeUnitLimit", "SetComputeUnitPrice", "ValidateNonce", "AdvanceNonceAccount", "Memo"]);
+  const TE_DISC = createHash("sha256").update("event:TradeEvent").digest().subarray(0, 8);
+  const maybeSwap = (logs: string[], w: string) => {
+    // A Pump.fun trade: only interesting when he is the trader (others' trades that merely mention him are noise).
+    const users = logs.filter((l) => l.startsWith("Program data: ")).map((l) => Buffer.from(l.slice(14), "base64"))
+      .filter((b) => b.length >= 113 && b.subarray(0, 8).equals(TE_DISC)).map((b) => b58(b.subarray(57, 89)));
+    if (users.length) return users.includes(w);
+    if (logs.some((l) => l.includes("ray_log"))) return true; // Raydium AMM v4 logs no instruction names
+    const ix = logs.flatMap((l) => { const m = l.match(/Instruction: (\w+)/); return m ? [m[1]!] : []; });
+    return ix.some((n) => !BORING_IX.has(n));
+  };
+  const handle = async (T: Target, sig: string) => {
+    const tx = await T.txs.fetch(sig); // retries; a failed one stays pending and the poll below tries it again
+    if (tx) for (const t of tradesOf(tx, sig, T.w)) onTrade(T, t);
+  };
+
+  await provider.start(targets.map((T) => T.w), (nt) => { const T = byWallet.get(nt.wallet); if (T && !nt.err) {
+    // Wallets that are mentioned in many txs they did not sign (transfers to them, account setup, bot traffic)
+    // would fill the RPC queue: fetch only txs whose logs look like a swap.
+    if (nt.logs && !maybeSwap(nt.logs, T.w)) { useRpc(`stream-dilewati-bukan-swap-${T.label}`); return; }
+    if (provider.queued > 300) { useRpc(`stream-dilewati-antrean-${T.label}`); return; } // the poll still catches his own txs
+    void handle(T, nt.signature);
+  } }, (s) => console.log(`   stream: ${s}`));
+  // Safety poll for missed notifications (spread over the interval so the RPC load stays flat).
+  const POLL_MS = Math.max(20_000, targets.length * 5_000);
+  let pi = 0;
+  const poll = setInterval(async () => {
+    const T = targets[pi++ % targets.length]!;
+    for (const sig of T.txs.pending()) void handle(T, sig);
+    useRpc(`poll-sigs-${T.label}`);
+    const sigs = await provider.getSignatures(T.w, { ...(T.lastSig ? { until: T.lastSig } : {}), limit: 100 }).catch(() => []);
+    if (sigs[0]) T.lastSig = sigs[0].signature;
+    for (const s of [...sigs].reverse()) if (!s.err) await handle(T, s.signature);
+  }, POLL_MS / targets.length);
+
+  // FAST PATH (Helius free tier max speed): logsSubscribe at "processed" for every target and decode the
+  // Pump.fun TradeEvent ("Program data:" log) -> mint, SOL, buy/sell, user, without waiting for the confirmed tx.
+  const TRADE_DISC = createHash("sha256").update("event:TradeEvent").digest().subarray(0, 8);
+  const lags: number[] = [];
+  let fastWs: WebSocket | null = null, fastStop = false;
+  const onFast = (T: Target, ev: { mint: string; sol: number; tok: number; isBuy: boolean; ts: number; sig: string; vSol: number; vTok: number }) => {
+    const lag = Math.max(0, Date.now() / 1000 - ev.ts);
+    lags.push(lag);
+    if (ev.vSol > 0 && ev.vTok > 0) evPx.set(ev.mint, { px: ev.vSol / 1e9 / (ev.vTok / 1e6), at: Date.now() }); // Pump.fun tokens: 6 decimals
+    const st = T.state.get(ev.mint);
+    if (!ev.isBuy) T.soldAt.set(ev.mint, Math.max(T.soldAt.get(ev.mint) ?? 0, ev.ts));
+    if (ev.isBuy && (!st || canReopen(st, ev.ts))) {
+      startNew(T, { mint: ev.mint, t: ev.ts, slot: 0, sig: ev.sig, v: 0, sol: -ev.sol, stable: 0, pre: 0, ata: null }, ` (cepat, ${lag.toFixed(1)}s setelah tx dia)`, st);
+      return;
+    }
+    if (ev.isBuy && st) st.lastBuy = Math.max(st.lastBuy ?? 0, ev.ts);
+    if (!ev.isBuy && st && EXIT_AT > 0 && st.cicil && st.pos > 0) void cicilSell(T, ev.mint, ev.tok / st.pos, ev.sig, `caller jual (cepat, ${lag.toFixed(1)}s)`);
+    if (!ev.isBuy && st && !st.closed && EXIT_AT > 0) {
+      const small = st.peak > 0 && ev.tok < st.pos * 0.1;
+      if (small && !st.extended) return; // a small sell: not "he sold" (during the holder extension any sell counts)
+      if (st.paper) void paperSell(T, ev.mint, `caller jual (cepat, ${lag.toFixed(1)}s)${small ? " saat perpanjangan" : ""}`);
+      else st.closed = true; // he sold before our paper buy went through: cancel it
+    }
+  };
+  const openFast = () => {
+    const url = process.env.SOLANA_WS_URL;
+    if (!url || fastStop) return;
+    const ws = new WebSocket(url);
+    fastWs = ws;
+    const subs = new Map<number, Target>(); // subscription id -> target
+    const ping = setInterval(() => { if (ws.readyState === WebSocket.OPEN) ws.ping(); }, 30_000);
+    ws.on("open", () => {
+      targets.forEach((T, i) => ws.send(JSON.stringify({ jsonrpc: "2.0", id: i + 1, method: "logsSubscribe", params: [{ mentions: [T.w] }, { commitment: "processed" }] })));
+      console.log(`   fast stream (processed): connected · ${targets.length} target`);
+    });
+    ws.on("message", (raw) => {
+      let m: { id?: number; result?: unknown; method?: string; params?: { subscription?: number; result?: { value?: { signature: string; err: unknown; logs?: string[] } } } };
+      try { m = JSON.parse(String(raw)); } catch { return; }
+      if (typeof m.id === "number" && typeof m.result === "number") { const T = targets[m.id - 1]; if (T) subs.set(m.result, T); return; }
+      if (m.method !== "logsNotification") return;
+      const T = subs.get(m.params?.subscription ?? -1);
+      const v = m.params?.result?.value;
+      if (!T || !v || v.err) return;
+      for (const line of v.logs ?? []) {
+        if (!line.startsWith("Program data: ")) continue;
+        const b = Buffer.from(line.slice(14), "base64");
+        if (b.length < 113 || !b.subarray(0, 8).equals(TRADE_DISC)) continue;
+        if (b58(b.subarray(57, 89)) !== T.w) continue; // a trade by someone else in the same tx
+        onFast(T, { mint: b58(b.subarray(8, 40)), sol: Number(b.readBigUInt64LE(40)) / 1e9, tok: Number(b.readBigUInt64LE(48)) / 1e6, isBuy: b[56] === 1, ts: Number(b.readBigInt64LE(89)), sig: v.signature, vSol: Number(b.readBigUInt64LE(97)), vTok: Number(b.readBigUInt64LE(105)) });
+      }
+    });
+    ws.on("error", () => {});
+    ws.on("close", () => { clearInterval(ping); if (!fastStop) { console.log("   fast stream: reconnecting"); setTimeout(openFast, 2000); } });
+  };
+  openFast();
+  // RPC queue watch: every call shares one rate-limited FIFO queue; a long queue delays detection and price lookups.
+  // Every 2 minutes with a long queue: queue size, current rate, 429s and the RPC calls by origin since the last report.
+  let queueWarnAt = 0, prevUse: Record<string, number> = {}, prev429 = 0;
+  const queueTimer = setInterval(() => {
+    const q = provider.queued;
+    if (q < 25 || Date.now() - queueWarnAt < 120_000) return;
+    const mins = queueWarnAt ? (Date.now() - queueWarnAt) / 60_000 : 0;
+    queueWarnAt = Date.now();
+    const d = Object.entries(rpcUse).map(([k, v]) => [k, v - (prevUse[k] ?? 0)] as const).filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]);
+    const c429 = rpcMetrics.counters["rpc_429"] ?? 0;
+    console.log(`[peringatan] antrean RPC menumpuk: ${q} request menunggu (deteksi & harga bisa telat) · laju ${provider.currentRps.toFixed(1)}/dtk · 429: +${c429 - prev429}${mins ? ` · ${mins.toFixed(1)} mnt terakhir` : ""}: ${d.map(([k, v]) => `${k} ${v}`).join(", ") || "-"}`);
+    prevUse = { ...rpcUse }; prev429 = c429;
+  }, 10_000);
+  // Daily tier ranking: right after each local midnight, for the day that just ended.
+  let rankTimer: NodeJS.Timeout | null = null;
+  const scheduleRank = () => {
+    const now = new Date(), next = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 5);
+    rankTimer = setTimeout(() => {
+      const d = localDay(new Date(Date.now() - 60_000));
+      for (const v of VARIANTS) { const r = dailyRanking(list, d, v); say(`\n${r.text}\n`, r.html); }
+      scheduleRank();
+    }, next.getTime() - now.getTime());
+  };
+  scheduleRank();
+  // Telegram commands (only chats in TELEGRAM_ALLOWED_CHAT_IDS are answered): /sell <token>, /posisi, /help
+  const openPositions = () => targets.flatMap((T) => [...T.state.entries()]
+    .filter(([, st]) => st.paper && (!st.closed || (st.cicil && !st.cicil.done)))
+    .map(([mint, st]) => ({ T, mint, st })));
+  const posLine = (p: ReturnType<typeof openPositions>[number]) =>
+    `• [${esc(p.T.label)}] ${tgLabel(p.mint)} · masuk ${p.st.entryMs ? clock(p.st.entryMs) : "?"} (${holdTxt(p.st.entryMs ? (Date.now() - p.st.entryMs) / 1000 : 0)})${p.st.sellAt ? ` · jual jam ${clock(p.st.sellAt)}` : ""}${p.st.closed ? " · <i>hanya sisa cicil</i>" : ""}`;
+  if (tg) {
+    tg.command("sell", async (args) => {
+      const q = args.join(" ").trim().toLowerCase();
+      const open = openPositions();
+      if (!open.length) return "📭 Tidak ada posisi paper yang terbuka.";
+      if (!q) return `Pakai: <code>/sell nama_token</code> (nama, simbol, atau alamat token)\n\n📂 Posisi terbuka:\n${open.map(posLine).join("\n")}`;
+      const nameOf = (m: string) => (names.get(m) ?? "").toLowerCase();
+      const symOf = (m: string) => (nameOf(m).split(" (")[0] ?? "").trim();
+      // best match first: exact address / symbol, then prefix of the address, then any part of the name
+      let hit = open.filter((p) => p.mint.toLowerCase() === q || symOf(p.mint) === q || symOf(p.mint) === q.replace(/^\$/, ""));
+      if (!hit.length) hit = open.filter((p) => q.length >= 4 && (p.mint.toLowerCase().startsWith(q) || p.mint.toLowerCase().endsWith(q)));
+      if (!hit.length) hit = open.filter((p) => nameOf(p.mint).includes(q));
+      if (!hit.length) return `❓ Tidak ada posisi terbuka yang cocok dengan "<b>${esc(q)}</b>".\n\n📂 Posisi terbuka:\n${open.map(posLine).join("\n")}`;
+      const mints = [...new Set(hit.map((p) => p.mint))];
+      if (mints.length > 1) return `⚠️ Ada ${mints.length} token yang cocok. Ketik lebih spesifik (misalnya 4 huruf awal alamatnya):\n${hit.map(posLine).join("\n")}`;
+      for (const p of hit) {
+        console.log(`${pre(p.T)} JUAL MANUAL lewat Telegram: ${label(p.mint)}`);
+        void paperSell(p.T, p.mint, MANUAL_WHY);
+        void cicilSell(p.T, p.mint, 1, null, MANUAL_WHY);
+      }
+      return `🖐 Menjual ${tgLabel(mints[0]!)} sekarang (ideal, realistis & cicil)… hasilnya menyusul di pesan PAPER SELL.`;
+    });
+    tg.command("posisi", async () => {
+      const open = openPositions();
+      return open.length ? `📂 <b>Posisi paper terbuka (${open.length})</b>\n${open.map(posLine).join("\n")}` : "📭 Tidak ada posisi paper yang terbuka.";
+    });
+    tg.command("target", async (args) => {
+      if ((args[0] ?? "").toLowerCase() === "reset") {
+        const { done, ...old } = goal;
+        Object.assign(goal, newGoal(), { done: [...(done ?? []), old] });
+        saveGoal();
+        return `🔄 Target lama disimpan (ideal ${usdSigned(old.ideal)}, ${old.n} trade). Target baru $${goal.goalUsd} mulai dari $0.`;
+      }
+      return [
+        `🏆 <b>Target untung gabungan semua target: $${goal.goalUsd}</b>`,
+        `📅 Sejak ${esc(goal.since.slice(0, 16).replace("T", " "))} UTC · tidak ter-reset saat restart`,
+        `• Ideal: ${goalBar(goal.ideal)} <b>${usdSigned(goal.ideal)}</b> (${goalPct(goal.ideal)}) · ${goal.wins}/${goal.n} menang${goal.reachedIdeal ? " ✅" : ""}`,
+        `• Realistis: ${goalBar(goal.real)} <b>${usdSigned(goal.real)}</b> (${goalPct(goal.real)}) · ${goal.rN} trade${goal.reachedReal ? " ✅" : ""}`,
+        `• Cicil: <b>${usdSigned(goal.cicil)}</b> · ${goal.cN} trade`,
+        `<i>/target reset → simpan yang lama, mulai target baru</i>`,
+      ].join("\n");
+    });
+    tg.command("help", async () => "🤖 <b>Perintah paper trader</b>\n/sell <i>nama_token</i> → jual paksa posisi itu sekarang\n/posisi → daftar posisi terbuka\n/target → progres target untung $" + goal.goalUsd + "\n/help → bantuan ini");
+    void tg.startPolling();
+  }
+  console.log(`TARGET $${goal.goalUsd} (gabungan, tersimpan di ${GOAL_FILE}, sejak ${goal.since.slice(0, 16)}): ideal ${usdSigned(goal.ideal)} (${goal.n} trade) · realistis ${usdSigned(goal.real)} · cicil ${usdSigned(goal.cicil)}`);
+  console.log("perpanjangan: selama waktu tambahan holder, caller jual berapa pun → ikut jual semua");
+  console.log("\nMemantau semua target… ranking harian dikirim tiap pukul 00:00 (Ctrl+C untuk berhenti)");
+  const stop = async () => {
+    clearInterval(poll);
+    if (rankTimer) clearTimeout(rankTimer);
+    clearInterval(queueTimer);
+    fastStop = true; fastWs?.close();
+    tg?.stop();
+    await provider.stop();
+    console.log(`\nRingkasan paper live: ${n} trade selesai, ${wins} menang, PnL ${realized.toFixed(2)} USD`);
+    for (const T of targets) console.log(`  [${T.label}] ${T.n} trade, ${T.wins} menang, PnL ${T.realized.toFixed(2)} USD · realistis ${T.rRealized.toFixed(2)} USD (${T.rWins}/${T.rN}) · log: ${T.file}`);
+    console.log(`Realistis semua target: ${rN} trade, ${rWins} menang, PnL ${rRealized.toFixed(2)} USD`);
+    console.log(`Cicil proporsional semua target: ${cN} trade, ${cWins} menang, PnL ${cRealized.toFixed(2)} USD`);
+    if (lags.length) console.log(`Latensi deteksi cepat: median ${median(lags).toFixed(1)}s dari ${lags.length} event`);
+    process.exit(0);
+  };
+  process.on("SIGINT", () => void stop());
+  if (minutes > 0) { await sleep(minutes * 60_000); await stop(); }
+}
+
+// Live runs for hours: log a stray error instead of letting it end the process silently.
+if (MODE === "live") {
+  process.on("uncaughtException", (e) => console.error(`[error] uncaughtException: ${e instanceof Error ? e.stack ?? e.message : String(e)}`));
+  process.on("unhandledRejection", (e) => console.error(`[error] unhandledRejection: ${e instanceof Error ? e.stack ?? e.message : String(e)}`));
+  process.on("exit", (code) => console.error(`[exit] proses berhenti dengan kode ${code}`));
+}
+if (MODE === "live") await live(ARG);
+else if (MODE === "check") { // npm run paper -- check <signature>: would the live filters follow this buy?
+  const sig = process.argv[3] ?? "";
+  const tx = await provider.getTransaction(sig);
+  const sp = await solUsd();
+  for (const t of tx ? tradesOf(tx, sig) : []) if (t.v > 0) { const nm = await tokenName(t.mint); console.log(nm, t.mint, "pre", t.pre, "stable", t.stable.toFixed(2), "sol", t.sol.toFixed(4), "→", (await skipReason(t, nm, sp, MIN_FIXED ?? 50)) ?? "IKUTI"); }
+  process.exit(0);
+}
+else if (MODE === "rank") { // npm run paper -- rank [YYYY-MM-DD] [kirim]: tier ranking of one local day (default today)
+  const day = /^\d{4}-\d{2}-\d{2}$/.test(process.argv[3] ?? "") ? process.argv[3]! : localDay(new Date());
+  const rs = VARIANTS.map((v) => dailyRanking(liveTargets(), day, v));
+  for (const r of rs) console.log(r.text + "\n");
+  if (process.argv.includes("kirim") && process.env.TELEGRAM_BOT_TOKEN && chatIds.length) {
+    const bot = new TelegramBot({ token: process.env.TELEGRAM_BOT_TOKEN, allowedChatIds: chatIds });
+    for (const r of rs) bot.broadcast(r.html);
+    await sleep(4000); // broadcast is queued: give it time to go out before exiting
+    console.log("(terkirim ke Telegram)");
+  }
+  process.exit(0);
+}
+else if (MODE === "price") { // npm run paper -- price <mint>: check the price sources for one token
+  const mint = process.argv[3] ?? "";
+  const nm = await tokenName(mint), lp = await latestPrice(mint), sp = await solUsd();
+  console.log(nm, "curve", await curvePrice(mint), "dexscreener", await dexPrice(mint), "→", lp?.src, lp ? fmtPx(mint, lp.price, sp) : "-", "·", await holderCount(mint), "holder");
+  process.exit(0);
+}
+else { await backtest(ARG); process.exit(0); }

@@ -1,0 +1,2 @@
+# Shell scripts run on the Linux VPS: keep LF on Windows checkouts
+*.sh text eol=lf
