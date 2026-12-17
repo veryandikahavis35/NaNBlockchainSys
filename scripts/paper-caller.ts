@@ -20,7 +20,7 @@
  */
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { DryRunner, LogStream, Metrics, SolanaRpcProvider, TelegramBot, TxFetcher, isOpen, loadControl, loadPositions, resumeAt, saveControl, savePositions, short, toSaved, base58 as b58, decodeCurve, swapPrice, judge, parseMinHolders, summarize, type FilterRow, type LogEvent, type Tally, type Verdict, type CicilSnap, type CicilTodo, type RpcTransaction, type DryResult, type SavedPosition, type SignatureInfo } from "@swi/core";
+import { DryRunner, LogStream, Metrics, SolanaRpcProvider, TelegramBot, TxFetcher, isOpen, loadControl, loadPositions, resumeAt, saveControl, savePositions, short, toSaved, base58 as b58, decodeCurve, swapPrice, pumpTradeEvents, judge, parseMinHolders, summarize, type FilterRow, type LogEvent, type Tally, type Verdict, type CicilSnap, type CicilTodo, type RpcTransaction, type DryResult, type SavedPosition, type SignatureInfo } from "@swi/core";
 
 const MODE = process.argv[2] ?? "backtest";
 const ARG = Number(process.argv[3] ?? (MODE === "live" ? 0 : 400));
@@ -315,6 +315,113 @@ function ownerDeltas(tx: RpcTransaction, mint: string): Map<string, number> {
   for (const b of tx.meta?.preTokenBalances ?? []) if (b.mint === mint && b.owner) d.set(b.owner, (d.get(b.owner) ?? 0) - Number(b.uiTokenAmount.amount) / 10 ** b.uiTokenAmount.decimals);
   for (const b of tx.meta?.postTokenBalances ?? []) if (b.mint === mint && b.owner) d.set(b.owner, (d.get(b.owner) ?? 0) + Number(b.uiTokenAmount.amount) / 10 ** b.uiTokenAmount.decimals);
   return d;
+}
+
+/**
+ * DATA LOG ONLY (does not change any buy or sell): for every paper buy, snapshots of the token at fixed times after our entry,
+ * one JSON line each in targets/paper-fitur.jsonl, joined to the trade results by `key` (his buy signature). Gathered to find out
+ * later which early signs (holders, liquidity, buy/sell flow, creator selling) tell a token that keeps rising from one that falls.
+ * Snapshots still running are lost on a restart. PAPER_FITUR=0 turns it off.
+ */
+const FITUR_FILE = "targets/paper-fitur.jsonl";
+const FITUR_ON = process.env.PAPER_FITUR !== "0";
+const FITUR_AT = [0, 15, 30, 45, 60, 90, 120, 180, 240, 300, 420, 600]; // seconds after our entry
+const FITUR_FLOW_UNTIL = 240, FITUR_FLOW_TXS = 15, FITUR_HOLDERS_AT = new Set([0, 60, 180]);
+const fiturWrite = (o: Record<string, unknown>) => { try { mkdirSync("targets", { recursive: true }); appendFileSync(FITUR_FILE, JSON.stringify(o) + "\n"); } catch { /* data log only */ } };
+async function fiturDex(mint: string) {
+  try {
+    const r = await fetch(`https://api.dexscreener.com/latest/dex/tokens/${mint}`, { signal: AbortSignal.timeout(5000) });
+    type P = { pairAddress?: string; dexId?: string; baseToken?: { address?: string }; liquidity?: { usd?: number }; marketCap?: number; fdv?: number; pairCreatedAt?: number; txns?: { m5?: { buys?: number; sells?: number } }; volume?: { m5?: number }; priceChange?: { m5?: number } };
+    const pairs = (((await r.json()) as { pairs?: P[] }).pairs ?? []).filter((p) => p.baseToken?.address === mint).sort((a, b) => (b.liquidity?.usd ?? 0) - (a.liquidity?.usd ?? 0));
+    const p = pairs[0];
+    return p ? { pool: p.pairAddress ?? null, dexId: p.dexId ?? null, pools: pairs.length, liqUsd: p.liquidity?.usd ?? null, mcap: p.marketCap ?? p.fdv ?? null, poolAgeSec: p.pairCreatedAt ? Math.round((Date.now() - p.pairCreatedAt) / 1000) : null, m5buys: p.txns?.m5?.buys ?? null, m5sells: p.txns?.m5?.sells ?? null, m5volUsd: p.volume?.m5 ?? null, m5chg: p.priceChange?.m5 ?? null } : null;
+  } catch { return null; }
+}
+/** Pump.fun curve: creator and SOL (or other quote) already paid in. null when not on a curve. */
+async function fiturCurve(curve: string) {
+  const bc = await rawRpc<{ value: { owner: string; data: [string, string] } | null }>("getAccountInfo", [curve, { encoding: "base64", commitment: "confirmed" }]);
+  useRpc("fitur");
+  if (bc?.value?.owner !== PUMP_PROGRAM) return null;
+  const buf = Buffer.from(bc.value.data[0], "base64"), c = decodeCurve(buf);
+  if (!c) return null;
+  const cr = buf.length >= 81 ? buf.subarray(49, 81) : null; // newer curves can leave it empty
+  return { creator: cr && cr.some((x) => x !== 0) ? b58(cr) : null, realQuote: buf.length >= 40 ? Number(buf.readBigUInt64LE(32)) : null, quote: c.quote, complete: c.complete };
+}
+/** Who launched the token: the fee payer of its first tx, when the token has fewer than 1000 txs (young tokens). */
+async function fiturLauncher(mint: string): Promise<string | null> {
+  const l = await rawRpc<SignatureInfo[]>("getSignaturesForAddress", [mint, { limit: 1000, commitment: "confirmed" }]);
+  useRpc("fitur");
+  const first = l && l.length < 1000 ? l[l.length - 1] : undefined;
+  if (!first) return null;
+  const tx = await rawRpc<RpcTransaction>("getTransaction", [first.signature, { encoding: "jsonParsed", maxSupportedTransactionVersion: 1, commitment: "confirmed" }]);
+  useRpc("fitur");
+  const k = tx?.transaction.message.accountKeys[0];
+  return k ? (typeof k === "string" ? k : k.pubkey) : null;
+}
+/** Buy/sell flow in the pool since `sinceS`: tx count, and from the newest FITUR_FLOW_TXS txs: buys, sells, distinct buyers and sellers, amounts in the quote token, creator selling. */
+async function fiturFlow(mint: string, pool: string, sinceS: number, creator: string | null) {
+  const sigs: SignatureInfo[] = [];
+  let before: string | undefined;
+  for (let page = 0; page < 3; page++) {
+    const l = await rawRpc<SignatureInfo[]>("getSignaturesForAddress", [pool, { limit: 1000, commitment: "confirmed", ...(before ? { before } : {}) }]);
+    useRpc("fitur");
+    if (!l?.length) break;
+    const fresh = l.filter((x) => (x.blockTime ?? 0) >= sinceS);
+    sigs.push(...fresh);
+    if (fresh.length < l.length || l.length < 1000) break;
+    before = l[l.length - 1]!.signature;
+  }
+  const ok = sigs.filter((x) => !x.err);
+  let buys = 0, sells = 0, buyQ = 0, sellQ = 0, creatorSold = false, read = 0, quote: string | null = null;
+  const buyers = new Set<string>(), sellers = new Set<string>();
+  for (const s of ok.slice(0, FITUR_FLOW_TXS)) {
+    const tx = await rawRpc<RpcTransaction>("getTransaction", [s.signature, { encoding: "jsonParsed", maxSupportedTransactionVersion: 1, commitment: "confirmed" }]);
+    useRpc("fitur");
+    if (!tx?.meta || tx.meta.err) continue;
+    const signers = tx.transaction.message.accountKeys.flatMap((k) => (typeof k !== "string" && k.signer ? [k.pubkey] : []));
+    const d = ownerDeltas(tx, mint), who = signers.find((x) => Math.abs(d.get(x) ?? 0) > 0);
+    const p = swapPrice(tx, mint);
+    if (!who || !p) continue;
+    read++;
+    const amt = d.get(who)!, q = quote === null || p.quote === quote ? Math.abs(amt) * p.price : 0; // amounts in the pool's quote token (SOL for most)
+    quote ??= p.quote;
+    if (amt > 0) { buys++; buyers.add(who); buyQ += q; } else { sells++; sellers.add(who); sellQ += q; if (creator && who === creator) creatorSold = true; }
+  }
+  return { txs: sigs.length, txsOk: ok.length, more: sigs.length >= 3000, read, buys, sells, buyers: buyers.size, sellers: sellers.size, quote: quote === WSOL ? "SOL" : quote, buyQ: +buyQ.toFixed(4), sellQ: +sellQ.toFixed(4), creatorSold };
+}
+/** Starts the snapshots of one paper buy; never throws, never waits for the trade. */
+function recordFeatures(o: { label: string; wallet: string; mint: string; key: string; buyPx: number; src: string; sp: number; hisUsd: number; hisFirstBuyS: number; entryMs: number }) {
+  if (!FITUR_ON || !o.key) return;
+  void (async () => {
+    try {
+      const cc = curveCache.get(o.mint), entryS = Math.floor(o.entryMs / 1000);
+      const cv = cc ? await fiturCurve(cc.curve).catch(() => null) : null;
+      const creator = cv?.creator ?? (await withTimeout(fiturLauncher(o.mint), 10_000).catch(() => null));
+      let pool: string | null = cv && !cv.complete ? cc!.curve : null, lastS = entryS - 30;
+      for (const t of FITUR_AT) {
+        const wait = o.entryMs + t * 1000 - Date.now();
+        if (wait > 0) await sleep(wait);
+        const nowS = Math.floor(Date.now() / 1000);
+        const [px, dex, holders] = await Promise.all([
+          t === 0 ? Promise.resolve({ price: o.buyPx, src: o.src }) : withTimeout(latestPrice(o.mint), 15_000),
+          fiturDex(o.mint),
+          FITUR_HOLDERS_AT.has(t) ? withTimeout(holderCount(o.mint), 10_000) : Promise.resolve(undefined),
+        ]);
+        if (!pool && dex?.pool) pool = dex.pool;
+        const curve = cc && t <= FITUR_FLOW_UNTIL ? await fiturCurve(cc.curve).catch(() => null) : null;
+        const flow = pool && t <= FITUR_FLOW_UNTIL ? await withTimeout(fiturFlow(o.mint, pool, lastS, creator), 25_000) : null;
+        lastS = nowS;
+        fiturWrite({
+          key: o.key, label: o.label, mint: o.mint, name: names.get(o.mint) ?? "", t, at: new Date().toISOString(), lateMs: Date.now() - (o.entryMs + t * 1000),
+          px: px?.price ?? null, rel: px?.price ? +(px.price / o.buyPx - 1).toFixed(4) : null, src: px?.src ?? null,
+          ...(t === 0 ? { buyPx: o.buyPx, solUsd: o.sp, hisUsd: +o.hisUsd.toFixed(2), lagMs: o.entryMs - o.hisFirstBuyS * 1000, hourWib: Number(new Date(o.entryMs).toLocaleString("en-GB", { timeZone: TZ, hour: "2-digit", hour12: false })), creator } : {}),
+          holders: holders === undefined ? undefined : holders,
+          onCurve: curve ? !curve.complete : cc ? false : null, curveQuote: curve?.realQuote ?? null,
+          dex, pool, flow,
+        });
+      }
+    } catch (e) { console.error(`  fitur ${short(o.mint)}: ${(e as Error).message}`); }
+  })();
 }
 
 /** Execution price of a swap in SOL per token, also for pools paired with another token. */
@@ -1202,6 +1309,7 @@ async function live(minutes: number) {
         s.sellAt = Date.now() + sellIn;
         log(T, mint, "BUY", `+${DELAY}s`, p.price, solIn, USD, "");
         persist();
+        recordFeatures({ label: T.label, wallet: T.w, mint, key: s.buySig ?? "", buyPx: p.price, src: p.src, sp, hisUsd: paidUsd, hisFirstBuyS: s.firstBuy, entryMs: s.entryMs });
         const asked = holderCount(mint), entryS = Date.now() / 1000;
         s.verdict = (async () => {
           const need = FILTER.minHolders[T.label] !== undefined, [ageSec, h] = await Promise.all([tokenAge(mint, entryS, FILTER.minAgeSec), asked]);
@@ -1268,8 +1376,9 @@ async function live(minutes: number) {
   const TE_DISC = createHash("sha256").update("event:TradeEvent").digest().subarray(0, 8);
   const maybeSwap = (logs: string[], w: string) => {
     // A Pump.fun trade: only interesting when he is the trader (others' trades that merely mention him are noise).
-    const users = logs.filter((l) => l.startsWith("Program data: ")).map((l) => Buffer.from(l.slice(14), "base64"))
-      .filter((b) => b.length >= 113 && b.subarray(0, 8).equals(TE_DISC)).map((b) => b58(b.subarray(57, 89)));
+    // Only events Pump.fun itself wrote: Raydium LaunchLab logs a "TradeEvent" with the same discriminator but another layout,
+    // and reading it as Pump.fun skipped his LaunchLab buys until the poll found them (8-21 s late).
+    const users = pumpTradeEvents(logs, TE_DISC).map((b) => b58(b.subarray(57, 89)));
     if (users.length) return users.includes(w);
     if (logs.some((l) => l.includes("ray_log"))) return true; // Raydium AMM v4 logs no instruction names
     const ix = logs.flatMap((l) => { const m = l.match(/Instruction: (\w+)/); return m ? [m[1]!] : []; });
@@ -1381,10 +1490,7 @@ async function live(minutes: number) {
   const fastStream = newStream("jalur cepat", "processed", (nt) => {
     const T = byWallet.get(nt.wallet);
     if (!T || nt.err) return;
-    for (const line of nt.logs) {
-      if (!line.startsWith("Program data: ")) continue;
-      const b = Buffer.from(line.slice(14), "base64");
-      if (b.length < 113 || !b.subarray(0, 8).equals(TRADE_DISC)) continue;
+    for (const b of pumpTradeEvents(nt.logs, TRADE_DISC)) { // Pump.fun's own events only (LaunchLab shares the discriminator)
       if (b58(b.subarray(57, 89)) !== T.w) continue; // a trade by someone else in the same tx
       onFast(T, { mint: b58(b.subarray(8, 40)), sol: Number(b.readBigUInt64LE(40)) / 1e9, tok: Number(b.readBigUInt64LE(48)) / 1e6, isBuy: b[56] === 1, ts: Number(b.readBigInt64LE(89)), sig: nt.signature, vSol: Number(b.readBigUInt64LE(97)), vTok: Number(b.readBigUInt64LE(105)) });
     }
