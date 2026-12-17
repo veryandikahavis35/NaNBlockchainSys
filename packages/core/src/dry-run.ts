@@ -33,8 +33,13 @@ export interface DryRunOptions {
   /** Time between sending and landing. */
   landBuyMs?: number;
   landSellMs?: number;
-  /** A sell that fails is built again, like a real bot would do. */
-  maxSellTries?: number;
+  /**
+   * A sell that fails is built again at the price of that moment, for this long. A token that just moved to a new pool
+   * has no route for a while; a real bot would keep trying instead of writing the position off.
+   */
+  sellWindowMs?: number;
+  /** Pause between those tries once the first few quick ones failed. */
+  sellRetryMs?: number;
   /** How often a buy asks for a route before it counts as impossible. */
   routeTries?: number;
   standIns?: string[];
@@ -47,7 +52,7 @@ export interface DryRunOptions {
  * "untested": the check itself could not be done (API down, no stand-in); says nothing about the order.
  */
 export type DryResult =
-  | { status: "ok"; tokensRaw: bigint; decimals: number; sol: number; feeSol: number; rentSol: number; route: string; buildMs: number; tries: number }
+  | { status: "ok"; tokensRaw: bigint; decimals: number; sol: number; feeSol: number; rentSol: number; route: string; buildMs: number; tries: number; waitMs?: number }
   | { status: "fail" | "untested"; why: string; feeSol: number; tries: number };
 
 interface TokenBal { mint: string; owner?: string; uiTokenAmount: { amount: string; decimals?: number } }
@@ -89,7 +94,7 @@ export class DryRunner {
   constructor(o: DryRunOptions) {
     this.o = {
       swapUrls: ["https://lite-api.jup.ag/swap/v1", "https://api.jup.ag/swap/v1"], fetchFn: fetch, slippageBps: 1500,
-      priorityLamports: 500_000, landBuyMs: 1500, landSellMs: 1500, maxSellTries: 4, routeTries: 6, standIns: STAND_INS, retryMs: 2000, ...o,
+      priorityLamports: 500_000, landBuyMs: 1500, landSellMs: 1500, sellWindowMs: 120_000, sellRetryMs: 3000, routeTries: 6, standIns: STAND_INS, retryMs: 2000, ...o,
     };
   }
 
@@ -116,11 +121,12 @@ export class DryRunner {
     });
   }
 
-  /** Sells `tokensRaw` base units of the token. */
+  /** Sells `tokensRaw` base units of the token. `waitMs` in the result: how long it took until an order could be built that went through. */
   async sell(mint: string, tokensRaw: bigint): Promise<DryResult> {
-    const used = new Set<string>();
+    const used = new Set<string>(), start = Date.now();
     let fees = 0, last: DryResult = { status: "untested", why: "tidak dicoba", feeSol: 0, tries: 0 };
-    for (let i = 1; i <= this.o.maxSellTries; i++) {
+    for (let i = 1; ; i++) {
+      const began = Date.now();
       last = await this.guard(i, async () => {
         const t0 = Date.now(), h = await this.standInSeller(mint, tokensRaw, used);
         used.add(h.owner);
@@ -137,9 +143,11 @@ export class DryRunner {
         const decimals = (v.preTokenBalances ?? []).find((x) => x.mint === mint)?.uiTokenAmount.decimals ?? 6;
         return { status: "ok" as const, tokensRaw, decimals, sol, feeSol, rentSol: 0, route: order.route, buildMs, tries: i };
       });
-      if (last.status === "ok") return { ...last, feeSol: last.feeSol + fees };
+      if (last.status === "ok") return { ...last, feeSol: last.feeSol + fees, waitMs: began - start };
       fees += last.feeSol;
-      if (i < this.o.maxSellTries) await sleep(this.o.retryMs / 4);
+      const pause = i < 4 ? this.o.retryMs / 4 : this.o.sellRetryMs;
+      if (Date.now() - start + pause > this.o.sellWindowMs) break;
+      await sleep(pause);
     }
     return { ...last, feeSol: fees };
   }

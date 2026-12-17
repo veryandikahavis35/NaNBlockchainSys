@@ -27,7 +27,7 @@ function setup(o: { sims?: object[]; quote?: (n: number) => Response; holders?: 
     bodies.push(JSON.parse(String(init!.body)));
     return Response.json({ swapTransaction: o.tx ?? unsigned });
   }) as typeof fetch;
-  const d = new DryRunner({ rpc, fetchFn, swapUrls: ["http://x"], landBuyMs: 0, landSellMs: 0, retryMs: 1, standIns: ["buyer"] });
+  const d = new DryRunner({ rpc, fetchFn, swapUrls: ["http://x"], landBuyMs: 0, landSellMs: 0, retryMs: 1, sellRetryMs: 2, sellWindowMs: 500, standIns: ["buyer"] });
   return { d, methods, bodies, quotes: () => quotes };
 }
 const noRoute = () => Response.json({ errorCode: "TOKEN_NOT_TRADABLE", error: "not tradable" }, { status: 400 });
@@ -102,6 +102,18 @@ describe("dry run", () => {
     expect(gone.bodies.map((x) => x.userPublicKey)).toEqual(["h1", "h2"]);
     const slip = setup({ sims: [{ err: { InstructionError: [3, { Custom: 6001 }] }, fee: 5000, preTokenBalances: [bal("h1", MINT, 5e6)] }, good] });
     expect(await slip.d.sell(MINT, 4_000_000n)).toMatchObject({ status: "ok", tries: 2, feeSol: 0.00001 });
+  });
+
+  it("keeps trying a sell until a route shows up, and records the price of that moment", async () => {
+    const good = { err: null, fee: 5000, preTokenBalances: [], postTokenBalances: [bal("h1", W, 30_000_000), bal("h2", W, 30_000_000)] };
+    const late = setup({ sims: [good], quote: (n) => (n < 12 ? noRoute() : Response.json({ routePlan: [{ swapInfo: { label: "Pump.fun Amm" } }] })) });
+    const r = await late.d.sell(MINT, 4_000_000n);
+    expect(r).toMatchObject({ status: "ok", tries: 12, sol: 0.03, feeSol: 0.000005, route: "Pump.fun Amm" });
+    expect(r.status === "ok" && r.waitMs).toBeGreaterThan(5);
+    const never = setup({ sims: [good], quote: noRoute }), t = Date.now();
+    expect(await never.d.sell(MINT, 4_000_000n)).toMatchObject({ status: "fail", why: "tidak ada rute untuk token ini", feeSol: 0 });
+    expect(Date.now() - t).toBeLessThan(1000);
+    expect(never.quotes()).toBeGreaterThan(5);
   });
 
   it("names the program's own error", () => {

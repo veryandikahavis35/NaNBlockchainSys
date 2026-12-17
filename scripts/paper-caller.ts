@@ -20,8 +20,7 @@
  */
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import WebSocket from "ws";
-import { DryRunner, Metrics, SolanaRpcProvider, TelegramBot, TxFetcher, isOpen, loadControl, loadPositions, resumeAt, saveControl, savePositions, short, toSaved, base58 as b58, decodeCurve, swapPrice, judge, parseMinHolders, summarize, type FilterRow, type Tally, type Verdict, type CicilSnap, type CicilTodo, type RpcTransaction, type DryResult, type SavedPosition, type SignatureInfo } from "@swi/core";
+import { DryRunner, LogStream, Metrics, SolanaRpcProvider, TelegramBot, TxFetcher, isOpen, loadControl, loadPositions, resumeAt, saveControl, savePositions, short, toSaved, base58 as b58, decodeCurve, swapPrice, judge, parseMinHolders, summarize, type FilterRow, type LogEvent, type Tally, type Verdict, type CicilSnap, type CicilTodo, type RpcTransaction, type DryResult, type SavedPosition, type SignatureInfo } from "@swi/core";
 
 const MODE = process.argv[2] ?? "backtest";
 const ARG = Number(process.argv[3] ?? (MODE === "live" ? 0 : 400));
@@ -71,6 +70,10 @@ type RealBuy = { ok: true; tokens: number; solIn: number; px: number; feeSol: nu
  * Nothing is signed or sent (see dry-run.ts). Results go to their own file and never change the paper variants.
  */
 const DRY_FILE = "targets/paper-dryrun.csv";
+/** A detection stream that is down this long is reported on Telegram. */
+const STREAM_WARN_MS = Math.max(1, Number(process.env.PAPER_STREAM_WARN_SEC ?? 60)) * 1000;
+/** A simulated sell that is refused (no route yet, price moving too fast) is tried again at the current price for this long. */
+const DRY_SELL_SEC = Math.max(10, Number(process.env.PAPER_DRY_SELL_SEC ?? 120));
 const DRY_HEADER = "time,wallet,label,mint,name,key,action,status,why,sol,tokensRaw,feeSol,rentSol,route,tries,solUsd,paperPx,dryPx,pnlUsd";
 type DryRow = Record<string, string>;
 const dryRows = (): DryRow[] => {
@@ -888,7 +891,7 @@ async function live(minutes: number) {
       if (j.error || j.result === undefined) throw new Error(`RPC ${method}: ${j.error?.message ?? r.status}`);
       return j.result;
     },
-    slippageBps: Math.round(REAL.slipTol * 1e4), priorityLamports: Math.round(REAL.prio * 1e9), landBuyMs: REAL.latBuy, landSellMs: REAL.latSell, maxSellTries: REAL.maxSellTries,
+    slippageBps: Math.round(REAL.slipTol * 1e4), priorityLamports: Math.round(REAL.prio * 1e9), landBuyMs: REAL.latBuy, landSellMs: REAL.latSell, sellWindowMs: DRY_SELL_SEC * 1000,
   });
   const dryBuys = new Map<string, Promise<DryResult>>(); // by the caller's buy signature
   const dryBase = (T: Target, mint: string, key: string) => ({ time: new Date().toISOString(), wallet: T.w, label: T.label, mint, name: names.get(mint) ?? "", key });
@@ -924,8 +927,9 @@ async function live(minutes: number) {
     if (s.status === "untested") { row({ status: "untested", why: `jual: ${s.why}` }); return out(`beli lolos, jual tidak teruji (${s.why})`); }
     const solOut = s.status === "ok" ? s.sol : 0; // a position that cannot be sold counts as a full loss
     const pnl = (solOut - b.sol - b.feeSol - s.feeSol) * sp;
-    row({ status: s.status, why: s.status === "ok" ? "" : s.why, sol: solOut, tokensRaw: b.tokensRaw, feeSol: s.feeSol, route: s.status === "ok" ? s.route : "", tries: s.tries, dryPx: s.status === "ok" ? dryPxOf(solOut, s.tokensRaw, s.decimals) : "", pnlUsd: pnl });
-    return out(s.status === "ok" ? `beli & jual lolos${s.tries > 1 ? ` (jual ${s.tries}x coba)` : ""} · PnL ${usdSigned(pnl)}` : `beli lolos, jual GAGAL (${s.why}) · dihitung rugi penuh ${usdSigned(pnl)}`);
+    const lateS = s.status === "ok" ? Math.round((s.waitMs ?? 0) / 1000) : 0, late = lateS >= 3 ? `baru bisa dijual setelah ${lateS} dtk` : "";
+    row({ status: s.status, why: s.status === "ok" ? late : s.why, sol: solOut, tokensRaw: b.tokensRaw, feeSol: s.feeSol, route: s.status === "ok" ? s.route : "", tries: s.tries, dryPx: s.status === "ok" ? dryPxOf(solOut, s.tokensRaw, s.decimals) : "", pnlUsd: pnl });
+    return out(s.status === "ok" ? `beli & jual lolos${late ? ` (${late}, ${s.tries}x coba)` : s.tries > 1 ? ` (jual ${s.tries}x coba)` : ""} · PnL ${usdSigned(pnl)}` : `beli lolos, jual GAGAL ${DRY_SELL_SEC} dtk (${s.why}) · dihitung rugi penuh ${usdSigned(pnl)}`);
   };
   /** Realistic buy: lands after the network delay, may fail or be rejected by the slippage limit. */
   const realEntry = async (T: Target, mint: string, decPx: number, sp: number): Promise<RealBuy> => {
@@ -1056,7 +1060,12 @@ async function live(minutes: number) {
     persist();
     const drying = drySell(T, mint, st.buySig ?? "", sp, p.price).catch((e) => { console.log(`[uji kering] ${(e as Error).message}`); return null; });
     const rr = await realExit(T, st, mint, why, p.price, sp);
-    const dr = await Promise.race([drying, sleep(8000).then(() => ({ text: "uji kering: masih diproses", html: "🧾 <b>Uji kering:</b> masih diproses, lihat /kering" }))]);
+    let dryDone = false; void drying.then(() => { dryDone = true; });
+    const dr = await Promise.race([drying, sleep(8000).then(() => {
+      if (dryDone) return null;
+      void drying.then((d) => { if (d) say(`${pre(T)} ${label(mint)} ${d.text}`, `${tgHead("🧾", T.label, "UJI KERING SELESAI")}\n${tgTokShort(mint)}\n${d.html}`); });
+      return { text: `uji kering: belum bisa dijual, dicoba terus sampai ${DRY_SELL_SEC} dtk`, html: `🧾 <b>Uji kering:</b> belum bisa dijual, dicoba terus sampai ${DRY_SELL_SEC} dtk` };
+    })]);
     const fv = st.verdict ? await withTimeout(st.verdict, 3000) : null;
     const chg = ((p.price / st.paper.buyPx - 1) * 100).toFixed(1);
     const entry = fmtPx(mint, st.paper.buyPx, st.paper.buySp), exit = fmtPx(mint, p.price, sp);
@@ -1310,32 +1319,45 @@ async function live(minutes: number) {
     const todo = [p.buySig, ...(sigs ?? []).filter((x) => !x.err && (x.blockTime ?? Infinity) >= p.firstBuy).map((x) => x.signature).reverse()];
     for (const sig of todo) if (!st.applied.has(sig)) await handle(T, sig);
   };
-  let streamSt = "menyambung", fastSt = "menyambung";
-
-  await provider.start(targets.map((T) => T.w), (nt) => { const T = byWallet.get(nt.wallet); if (T && !nt.err) {
+  // Both streams prove that data arrives and replace themselves when it does not (see log-stream.ts). While one is down the
+  // poll below runs faster, and right after it is back the poll reads what was missed.
+  const wsUrl = process.env.SOLANA_WS_URL || "wss://api.mainnet-beta.solana.com";
+  const newStream = (name: string, commitment: "processed" | "confirmed", onLogs: (e: LogEvent) => void) => new LogStream({
+    url: wsUrl, wallets: targets.map((T) => T.w), commitment, onLogs,
+    onLive: (ms) => { console.log(`   ${name}: data masuk${ms > 1000 ? ` (setelah ${fmtDur(ms / 1000)})` : ""} · ${targets.length} target`); pollAll(); },
+    onDown: (why) => { console.log(`   ${name}: terputus (${why}) → menyambung ulang`); pollAll(); },
+  });
+  const slowStream = newStream("jalur biasa", "confirmed", (nt) => { const T = byWallet.get(nt.wallet); if (T && !nt.err) {
     // Wallets that are mentioned in many txs they did not sign (transfers to them, account setup, bot traffic)
     // would fill the RPC queue: fetch only txs whose logs look like a swap.
-    if (nt.logs && !maybeSwap(nt.logs, T.w)) { useRpc(`stream-dilewati-bukan-swap-${T.label}`); return; }
+    if (!maybeSwap(nt.logs, T.w)) { useRpc(`stream-dilewati-bukan-swap-${T.label}`); return; }
     if (provider.queued > 300) { useRpc(`stream-dilewati-antrean-${T.label}`); return; } // the poll still catches his own txs
     void handle(T, nt.signature);
-  } }, (s) => { streamSt = s; console.log(`   stream: ${s}`); });
+  } });
   // Safety poll for missed notifications (spread over the interval so the RPC load stays flat).
   const POLL_MS = Math.max(20_000, targets.length * 5_000);
   let pi = 0;
-  const poll = setInterval(async () => {
-    const T = targets[pi++ % targets.length]!;
+  const pollOne = async (T: Target) => {
     for (const sig of T.txs.pending()) void handle(T, sig);
     useRpc(`poll-sigs-${T.label}`);
     const sigs = await provider.getSignatures(T.w, { ...(T.lastSig ? { until: T.lastSig } : {}), limit: 100 }).catch(() => []);
     if (sigs[0]) T.lastSig = sigs[0].signature;
-    for (const s of [...sigs].reverse()) if (!s.err) await handle(T, s.signature);
-  }, POLL_MS / targets.length);
+    const mine = [...sigs].reverse().filter((s) => !s.err);
+    for (const s of mine) if (s.blockTime) for (const x of [slowStream, fastStream]) x.expect(s.signature, s.blockTime * 1000);
+    for (const s of mine) await handle(T, s.signature);
+  };
+  let pollTimer: NodeJS.Timeout | null = null, pollStop = false;
+  const pollTick = () => {
+    void pollOne(targets[pi++ % targets.length]!).catch(() => {});
+    const step = POLL_MS / targets.length;
+    pollTimer = setTimeout(pollTick, fastStream.live && slowStream.live ? step : Math.min(step, 1500));
+  };
+  const pollAll = () => { if (pollStop || !pollTimer) return; for (const T of targets) if (T.lastSig) void pollOne(T).catch(() => {}); };
 
   // FAST PATH (Helius free tier max speed): logsSubscribe at "processed" for every target and decode the
   // Pump.fun TradeEvent ("Program data:" log) -> mint, SOL, buy/sell, user, without waiting for the confirmed tx.
   const TRADE_DISC = createHash("sha256").update("event:TradeEvent").digest().subarray(0, 8);
   const lags: number[] = [];
-  let fastWs: WebSocket | null = null, fastStop = false;
   const onFast = (T: Target, ev: { mint: string; sol: number; tok: number; isBuy: boolean; ts: number; sig: string; vSol: number; vTok: number }) => {
     const lag = Math.max(0, Date.now() / 1000 - ev.ts);
     lags.push(lag);
@@ -1356,38 +1378,29 @@ async function live(minutes: number) {
       else st.closed = true; // he sold before our paper buy went through: cancel it
     }
   };
-  const openFast = () => {
-    const url = process.env.SOLANA_WS_URL;
-    if (!url || fastStop) return;
-    const ws = new WebSocket(url);
-    fastWs = ws;
-    const subs = new Map<number, Target>(); // subscription id -> target
-    const ping = setInterval(() => { if (ws.readyState === WebSocket.OPEN) ws.ping(); }, 30_000);
-    ws.on("open", () => {
-      targets.forEach((T, i) => ws.send(JSON.stringify({ jsonrpc: "2.0", id: i + 1, method: "logsSubscribe", params: [{ mentions: [T.w] }, { commitment: "processed" }] })));
-      fastSt = "connected";
-      console.log(`   fast stream (processed): connected · ${targets.length} target`);
-    });
-    ws.on("message", (raw) => {
-      let m: { id?: number; result?: unknown; method?: string; params?: { subscription?: number; result?: { value?: { signature: string; err: unknown; logs?: string[] } } } };
-      try { m = JSON.parse(String(raw)); } catch { return; }
-      if (typeof m.id === "number" && typeof m.result === "number") { const T = targets[m.id - 1]; if (T) subs.set(m.result, T); return; }
-      if (m.method !== "logsNotification") return;
-      const T = subs.get(m.params?.subscription ?? -1);
-      const v = m.params?.result?.value;
-      if (!T || !v || v.err) return;
-      for (const line of v.logs ?? []) {
-        if (!line.startsWith("Program data: ")) continue;
-        const b = Buffer.from(line.slice(14), "base64");
-        if (b.length < 113 || !b.subarray(0, 8).equals(TRADE_DISC)) continue;
-        if (b58(b.subarray(57, 89)) !== T.w) continue; // a trade by someone else in the same tx
-        onFast(T, { mint: b58(b.subarray(8, 40)), sol: Number(b.readBigUInt64LE(40)) / 1e9, tok: Number(b.readBigUInt64LE(48)) / 1e6, isBuy: b[56] === 1, ts: Number(b.readBigInt64LE(89)), sig: v.signature, vSol: Number(b.readBigUInt64LE(97)), vTok: Number(b.readBigUInt64LE(105)) });
-      }
-    });
-    ws.on("error", () => {});
-    ws.on("close", () => { clearInterval(ping); if (!fastStop) { fastSt = "reconnecting"; console.log("   fast stream: reconnecting"); setTimeout(openFast, 2000); } });
-  };
-  openFast();
+  const fastStream = newStream("jalur cepat", "processed", (nt) => {
+    const T = byWallet.get(nt.wallet);
+    if (!T || nt.err) return;
+    for (const line of nt.logs) {
+      if (!line.startsWith("Program data: ")) continue;
+      const b = Buffer.from(line.slice(14), "base64");
+      if (b.length < 113 || !b.subarray(0, 8).equals(TRADE_DISC)) continue;
+      if (b58(b.subarray(57, 89)) !== T.w) continue; // a trade by someone else in the same tx
+      onFast(T, { mint: b58(b.subarray(8, 40)), sol: Number(b.readBigUInt64LE(40)) / 1e9, tok: Number(b.readBigUInt64LE(48)) / 1e6, isBuy: b[56] === 1, ts: Number(b.readBigInt64LE(89)), sig: nt.signature, vSol: Number(b.readBigUInt64LE(97)), vTok: Number(b.readBigUInt64LE(105)) });
+    }
+  });
+  slowStream.start(); fastStream.start(); pollTick();
+  // A stream that stays down for a minute is reported, and so is its return.
+  const warned = new Set<string>();
+  const streams = [["Jalur cepat", fastStream], ["Jalur biasa", slowStream]] as const;
+  const streamTimer = setInterval(() => {
+    for (const [name, x] of streams) {
+      if (x.downMs > STREAM_WARN_MS && !warned.has(name)) {
+        warned.add(name);
+        say(`[peringatan] ${name} mati ${fmtDur(x.downMs / 1000)}: ${x.reason}`, `⚠️ <b>${name} terputus</b> sejak ${fmtDur(x.downMs / 1000)} lalu\n${esc(x.reason)}\nTerus menyambung ulang. Sementara itu transaksi target dicek lebih sering, deteksi bisa telat beberapa detik.`);
+      } else if (x.live && warned.delete(name)) say(`[info] ${name} pulih`, `✅ <b>${name} pulih</b>, deteksi kembali normal.`);
+    }
+  }, Math.min(10_000, STREAM_WARN_MS));
   // RPC queue watch: every call shares one rate-limited FIFO queue; a long queue delays detection and price lookups.
   // Every 2 minutes with a long queue: queue size, current rate, 429s and the RPC calls by origin since the last report.
   let queueWarnAt = 0, prevUse: Record<string, number> = {}, prev429 = 0;
@@ -1463,7 +1476,7 @@ async function live(minutes: number) {
         control.stopped ? `⛔ <b>Dihentikan</b>${control.since ? ` sejak ${clock(Date.parse(control.since))} ${TZ_LBL}` : ""}: tidak beli token baru (/lanjut)` : "🟢 <b>Trader jalan</b>",
         `🎯 Target siap: ${f.length - wait.length}/${f.length}${wait.length ? ` · masih belajar: ${wait.map((T) => esc(T.label)).join(", ")}` : ` (${f.map((T) => esc(T.label)).join(", ")})`}`,
         `📂 Posisi terbuka: ${openPositions().length}`,
-        `🔌 Koneksi Solana: ${streamSt === "connected" && fastSt === "connected" ? "tersambung" : esc(`${streamSt} / ${fastSt}`)}`,
+        ...streams.map(([name, x]) => `🔌 ${name}: ${x.live ? `✅ data masuk${x.lastDataAt ? ` (terakhir ${fmtDur((Date.now() - x.lastDataAt) / 1000)} lalu)` : ""}` : `⚠️ terputus ${fmtDur(x.downMs / 1000)} (${esc(x.reason)})`}${x.drops ? ` · ${x.drops}x sambung ulang` : ""}`),
         `⏱ Menyala sejak ${clock(startedMs)} ${TZ_LBL} (${fmtDur((Date.now() - startedMs) / 1000)})`,
       ].join("\n");
     });
@@ -1532,10 +1545,11 @@ async function live(minutes: number) {
   console.log("perpanjangan: selama waktu tambahan holder, caller jual berapa pun → ikut jual semua");
   console.log("\nMemantau semua target… ranking harian dikirim tiap pukul 00:00 (Ctrl+C untuk berhenti)");
   const stop = async () => {
-    clearInterval(poll);
+    pollStop = true; if (pollTimer) clearTimeout(pollTimer);
+    clearInterval(streamTimer);
     if (rankTimer) clearTimeout(rankTimer);
     clearInterval(queueTimer);
-    fastStop = true; fastWs?.close();
+    fastStream.stop(); slowStream.stop();
     persist();
     const left = openPositions().length;
     if (left) console.log(`${left} posisi terbuka disimpan dan dilanjutkan saat trader menyala lagi`);
@@ -1549,6 +1563,16 @@ async function live(minutes: number) {
     process.exit(0);
   };
   process.on("SIGINT", () => void stop()); process.on("SIGTERM", () => void stop());
+  // Simulated sells cut off by a restart (they may try for minutes): go on with those whose position is already closed.
+  const dryOld = dryRows(), drySold = new Set(dryOld.filter((r) => r["action"] === "SELL").map((r) => r["key"])), held = new Set(saved.positions.map((p) => p.buySig));
+  for (const r of dryOld) {
+    const T = byWallet.get(r["wallet"] ?? ""), key = r["key"] ?? "", mint = r["mint"] ?? "";
+    if (!T || !key || r["action"] !== "BUY" || r["status"] !== "ok" || drySold.has(key) || held.has(key) || Date.now() - Date.parse(r["time"] ?? "") > 1_800_000) continue;
+    void (async () => {
+      const d = await drySell(T, mint, key, sp0, (await priceOrLast(mint, 20_000))?.price ?? Number(r["paperPx"]));
+      if (d) say(`${pre(T)} ${r["name"] || mint} ${d.text}`, `${tgHead("🧾", T.label, "UJI KERING SELESAI")}\n${tgTokShort(mint)}\n${d.html}`);
+    })().catch((e) => console.log(`[uji kering] ${(e as Error).message}`));
+  }
   for (const p of saved.positions) void restore(p).catch((e) => say(`[${p.label}] [peringatan] posisi ${p.mint} gagal dilanjutkan: ${(e as Error).message}`));
   for (const T of followed()) {
     for (let i = 1; ; i++) {
