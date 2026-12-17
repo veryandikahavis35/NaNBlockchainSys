@@ -21,3 +21,5 @@ export * from "./format.ts";
 export * from "./address-check.ts";
 export * from "./paper-positions.ts";
 export * from "./dry-run.ts";
+export * from "./swap-price.ts";
+export * from "./paper-filter.ts";

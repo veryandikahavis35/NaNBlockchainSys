@@ -21,7 +21,7 @@
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import WebSocket from "ws";
-import { DryRunner, Metrics, SolanaRpcProvider, TelegramBot, TxFetcher, isOpen, loadControl, loadPositions, resumeAt, saveControl, savePositions, short, toSaved, type CicilSnap, type CicilTodo, type RpcTransaction, type DryResult, type SavedPosition, type SignatureInfo } from "@swi/core";
+import { DryRunner, Metrics, SolanaRpcProvider, TelegramBot, TxFetcher, isOpen, loadControl, loadPositions, resumeAt, saveControl, savePositions, short, toSaved, base58 as b58, decodeCurve, swapPrice, judge, parseMinHolders, summarize, type FilterRow, type Tally, type Verdict, type CicilSnap, type CicilTodo, type RpcTransaction, type DryResult, type SavedPosition, type SignatureInfo } from "@swi/core";
 
 const MODE = process.argv[2] ?? "backtest";
 const ARG = Number(process.argv[3] ?? (MODE === "live" ? 0 : 400));
@@ -84,6 +84,24 @@ const dryWrite = (r: Record<string, string | number | bigint>) => {
     appendFileSync(DRY_FILE, DRY_HEADER.split(",").map((k) => String(r[k] ?? "").replace(/[,\r\n]/g, " ")).join(",") + "\n");
   } catch (e) { console.log(`[uji kering] gagal disimpan: ${(e as Error).message}`); }
 };
+const fmtDur = (s: number) => (s < 120 ? `${Math.round(s)}s` : `${(s / 60).toFixed(1)}m`);
+/**
+ * Saringan (see paper-filter.ts): marks each paper trade as passed or rejected at the moment of the buy and collects the results
+ * of both groups in its own file. It changes no buy or sell and is not part of the goal.
+ */
+const FILTER_FILE = "targets/paper-saringan.csv", FILTER_HEADER = "time,label,wallet,mint,name,key,kind,value,why,holders,ageSec";
+const FILTER = { minAgeSec: Number(process.env.PAPER_FILTER_MIN_AGE_SEC ?? 120), minHolders: parseMinHolders(process.env.PAPER_FILTER_HOLDERS ?? "D4CS:100") };
+const filterRules = `umur token ≥ ${fmtDur(FILTER.minAgeSec)}${Object.entries(FILTER.minHolders).map(([l, n]) => ` · [${l}] ≥ ${n} pemegang`).join("")}`;
+const filterRows = (): FilterRow[] => existsSync(FILTER_FILE) ? readFileSync(FILTER_FILE, "utf8").split("\n").slice(1).filter(Boolean).map((l) => { const c = l.split(","); return { key: c[5] ?? "", kind: c[6] ?? "", value: c[7] ?? "" }; }) : [];
+/** One row per trade and kind, also when a sell is repeated after a restart. */
+const filterWrite = (r: Record<string, string | number>) => {
+  try {
+    if (!r["key"] || filterRows().some((x) => x.key === r["key"] && x.kind === r["kind"])) return;
+    if (!existsSync(FILTER_FILE)) appendFileSync(FILTER_FILE, FILTER_HEADER + "\n");
+    appendFileSync(FILTER_FILE, FILTER_HEADER.split(",").map((k) => String(r[k] ?? "").replace(/[,\r\n]/g, " ")).join(",") + "\n");
+  } catch (e) { console.log(`[saringan] gagal disimpan: ${(e as Error).message}`); }
+};
+const filterSummary = () => summarize(filterRows(), new Map(dryRows().filter((r) => r["action"] === "SELL" && r["pnlUsd"]).map((r) => [r["key"] ?? "", Number(r["pnlUsd"])])));
 const holderTierTxt = HOLDER_TIERS.map(([min, sec]) => `+${Math.round(sec / 60)} mnt jika holder ${min === HOLDER_MIN + 1 ? `> ${HOLDER_MIN}` : `≥ ${min}`}`).reverse().join(" / ");
 /**
  * Live only: follow his buy only if he paid at least this much (USD, from SOL/USDC/USDT spent).
@@ -126,22 +144,12 @@ const keysOf = (tx: RpcTransaction) => tx.transaction.message.accountKeys.map((k
 const isSigner = (tx: RpcTransaction, who: string) => tx.transaction.message.accountKeys.some((k) => typeof k !== "string" && k.pubkey === who && k.signer);
 const median = (a: number[]) => (a.length ? [...a].sort((x, y) => x - y)[Math.floor(a.length / 2)]! : NaN);
 const hhmmss = (s: number) => new Date(s * 1000).toISOString().slice(11, 19);
-const fmtDur = (s: number) => (s < 120 ? `${Math.round(s)}s` : `${(s / 60).toFixed(1)}m`);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** Resolves to the promise's value, or to null after ms (the slow call keeps running but is no longer awaited). */
 const withTimeout = <T>(p: Promise<T>, ms: number): Promise<T | null> =>
   Promise.race([p.catch(() => null), new Promise<null>((r) => setTimeout(() => r(null), ms))]);
 /** Last price we saw for each mint (fallback when a lookup times out). */
 const lastPx = new Map<string, { price: number; at: number }>();
-
-const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-/** Base58 for 32-byte public keys (no dependency). */
-function b58(buf: Uint8Array): string {
-  let n = BigInt("0x" + (Buffer.from(buf).toString("hex") || "0")), out = "";
-  while (n > 0n) { out = B58[Number(n % 58n)] + out; n /= 58n; }
-  for (const x of buf) { if (x !== 0) break; out = "1" + out; }
-  return out;
-}
 
 // ---------- token names ----------
 const names = new Map<string, string>();
@@ -186,6 +194,33 @@ async function holderCount(mint: string): Promise<number | null> {
     const accs = ((await r.json()) as { result?: { token_accounts?: { owner: string; amount: number | string }[] } }).result?.token_accounts;
     return accs ? new Set(accs.filter((a) => Number(a.amount) > 0).map((a) => a.owner)).size : null;
   } catch { return null; }
+}
+/** Age of the oldest pool DexScreener knows (s); the token itself can be older. */
+async function poolAge(mint: string, atS: number): Promise<number | null> {
+  try {
+    const r = await fetch(`https://api.dexscreener.com/latest/dex/tokens/${mint}`, { signal: AbortSignal.timeout(5000) });
+    const at = (((await r.json()) as { pairs?: { pairCreatedAt?: number }[] }).pairs ?? []).flatMap((p) => (p.pairCreatedAt ? [p.pairCreatedAt / 1000] : []));
+    return at.length ? atS - Math.min(...at) : null;
+  } catch { return null; }
+}
+/**
+ * Age of a token at time `atS` (unix s), from its first transaction. Pages back only until it is sure the token is older than
+ * `enoughS` (then the age is a lower bound). A token with thousands of txs a minute cannot be paged back far: then its oldest
+ * pool on DexScreener counts, if that one is old enough. null = not readable.
+ */
+async function tokenAge(mint: string, atS: number, enoughS: number): Promise<number | null> {
+  let before: string | undefined;
+  for (let page = 0, tries = 0; page < 12;) {
+    const l = await rawRpc<SignatureInfo[]>("getSignaturesForAddress", [mint, { limit: 1000, commitment: "confirmed", ...(before ? { before } : {}) }]);
+    useRpc("saringan-umur");
+    if (!l || (!l.length && !before)) { if (++tries > 3) return null; await sleep(1000); continue; } // busy node, or not indexed yet
+    const first = l[l.length - 1], age = first?.blockTime ? Math.max(0, atS - first.blockTime) : null;
+    if (age !== null && (age >= enoughS || l.length < 1000)) return age;
+    if (!first || l.length < 1000) return null;
+    before = first.signature;
+    if (++page === 3) { const pool = await poolAge(mint, atS); if (pool !== null && pool >= enoughS) return pool; }
+  }
+  return null;
 }
 /**
  * Why his buy must NOT be followed, or null to follow it:
@@ -279,21 +314,10 @@ function ownerDeltas(tx: RpcTransaction, mint: string): Map<string, number> {
   return d;
 }
 
-/** Execution price (SOL per token) of a swap, from the pool's side: |pool SOL change| / |pool token change|. */
-function poolPrice(tx: RpcTransaction, mint: string): number | null {
-  if (!tx.meta || tx.meta.err) return null;
-  const keys = keysOf(tx);
-  let pool: string | null = null, poolTok = 0;
-  for (const [owner, v] of ownerDeltas(tx, mint)) {
-    if (isSigner(tx, owner) || Math.abs(v) <= Math.abs(poolTok)) continue;
-    pool = owner; poolTok = v;
-  }
-  if (!pool || !poolTok) return null;
-  const i = keys.indexOf(pool);
-  let sol = i >= 0 ? (tx.meta.postBalances[i]! - tx.meta.preBalances[i]!) / 1e9 : 0;
-  sol += ownerDeltas(tx, WSOL).get(pool) ?? 0;
-  if (!sol || Math.sign(sol) === Math.sign(poolTok)) return null; // pool must give tokens for SOL or vice versa
-  return Math.abs(sol) / Math.abs(poolTok);
+/** Execution price of a swap in SOL per token, also for pools paired with another token. */
+async function poolPrice(tx: RpcTransaction, mint: string): Promise<number | null> {
+  const p = swapPrice(tx, mint), q = p ? await quoteInSol(p.quote) : null;
+  return p && q ? p.price * q : null;
 }
 
 interface Trade { mint: string; t: number; slot: number; sig: string; v: number; sol: number; /** USDC+USDT change of the wallet (some wallets trade with stablecoins) */ stable: number; /** his balance of this token before the tx */ pre: number; /** his token account for this mint */ ata: string | null }
@@ -408,12 +432,11 @@ async function priceAt(mint: string, sigs: SignatureInfo[], t: number, maxTries 
     if (++tries > maxTries) break; // many bot txs touch the mint without moving any balance
     useRpc("harga-swap-tx");
     const tx = await provider.getTransaction(s.signature).catch(() => null);
-    const p = tx ? poolPrice(tx, mint) : null;
+    const p = tx ? await poolPrice(tx, mint) : null;
     if (p) return { price: p, at: tx!.blockTime ?? 0 };
   }
   return null;
 }
-/** Latest swap price; retried because a token only seconds old may not be indexed yet. */
 const PUMP_PROGRAM = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P";
 async function rawRpc<T>(method: string, params: unknown): Promise<T | null> {
   try {
@@ -421,33 +444,65 @@ async function rawRpc<T>(method: string, params: unknown): Promise<T | null> {
     return ((await r.json()) as { result?: T }).result ?? null;
   } catch { return null; }
 }
+/** USD price of a token per UI unit of its raw amount: Jupiter, else the middle one of DexScreener's five biggest pools (a single pool can be nonsense). */
+async function tokenUsd(mint: string): Promise<number | null> {
+  try {
+    const r = await fetch(`https://lite-api.jup.ag/price/v3?ids=${mint}`, { signal: AbortSignal.timeout(4000) });
+    const p = ((await r.json()) as Record<string, { usdPrice?: number; scaledUiConfig?: { usdPricePrescaled?: number } } | undefined>)[mint];
+    const v = Number(p?.scaledUiConfig?.usdPricePrescaled ?? p?.usdPrice); // some stock tokens show a scaled amount; we count raw amounts
+    if (v > 0) return v;
+  } catch { /* next source */ }
+  try {
+    const r = await fetch(`https://api.dexscreener.com/latest/dex/tokens/${mint}`, { signal: AbortSignal.timeout(5000) });
+    const l = (((await r.json()) as { pairs?: { baseToken?: { address?: string }; priceUsd?: string; liquidity?: { usd?: number } }[] }).pairs ?? []).filter((x) => x.baseToken?.address === mint && Number(x.priceUsd) > 0);
+    const v = median(l.sort((x, y) => (y.liquidity?.usd ?? 0) - (x.liquidity?.usd ?? 0)).slice(0, 5).map((x) => Number(x.priceUsd)));
+    return v > 0 ? v : null;
+  } catch { return null; }
+}
+/** SOL value of one unit of the token a pool is paired with. Kept 30 s; when no source answers, the last known value. */
+const quoteSol = new Map<string, { v: number; at: number }>();
+async function quoteInSol(quote: string): Promise<number | null> {
+  if (quote === WSOL) return 1;
+  const c = quoteSol.get(quote);
+  if (c && Date.now() - c.at < 30_000) return c.v;
+  const [usd, sol] = await Promise.all([QUOTES.has(quote) ? 1 : tokenUsd(quote), solUsd().catch(() => null)]);
+  if (usd && sol) { const v = usd / sol; quoteSol.set(quote, { v, at: Date.now() }); return v; }
+  return c?.v ?? null;
+}
+const mintDecimals = new Map<string, number>([[WSOL, 9]]);
+async function decimalsOf(mint: string): Promise<number | null> {
+  const c = mintDecimals.get(mint);
+  if (c !== undefined) return c;
+  const d = (await rawRpc<{ value?: { decimals?: number } }>("getTokenSupply", [mint]))?.value?.decimals;
+  if (d !== undefined) mintDecimals.set(mint, d);
+  return d ?? null;
+}
 /**
  * Spot price (SOL per token) read straight from the Pump.fun bonding-curve account:
- * virtual SOL reserves / virtual token reserves. Works even when the token is flooded with bot txs
+ * virtual quote reserves / virtual token reserves, converted to SOL when the curve is paired with another token. Works even when the token is flooded with bot txs
  * that touch the mint without moving balances. null if the token is not on a live Pump.fun curve.
  */
-const curveCache = new Map<string, { curve: string; decimals: number }>(); // mint -> bonding-curve account (found once, then 1 call per price)
-async function readCurve(curve: string, decimals: number, commitment: string): Promise<number | null | "notcurve"> {
+const curveCache = new Map<string, { curve: string; decimals: number; quote?: string }>(); // mint -> bonding-curve account (found once, then 1 call per price)
+async function readCurve(mint: string, curve: string, decimals: number, commitment: string): Promise<number | null | "notcurve"> {
   const bc = await rawRpc<{ value: { owner: string; data: [string, string] } | null }>("getAccountInfo", [curve, { encoding: "base64", commitment }]);
   if (bc?.value?.owner !== PUMP_PROGRAM) return "notcurve";
-  const buf = Buffer.from(bc.value.data[0], "base64");
-  if (buf.length < 49) return null;
-  // layout: 8-byte discriminator, virtualTokenReserves u64, virtualSolReserves u64, realToken u64, realSol u64, supply u64, complete bool
-  const vTok = Number(buf.readBigUInt64LE(8)), vSol = Number(buf.readBigUInt64LE(16)), complete = buf[48] === 1;
-  if (complete || !vTok || !vSol) return null; // migrated: the curve no longer prices the token
-  return vSol / 1e9 / (vTok / 10 ** decimals);
+  const c = decodeCurve(Buffer.from(bc.value.data[0], "base64"));
+  if (!c) return null;
+  curveCache.set(mint, { curve, decimals, quote: c.quote });
+  if (c.complete || !c.tokenRaw || !c.quoteRaw) return null; // migrated: the curve no longer prices the token
+  const [dec, inSol] = await Promise.all([decimalsOf(c.quote), quoteInSol(c.quote)]);
+  return dec !== null && inSol ? (c.quoteRaw / 10 ** dec / (c.tokenRaw / 10 ** decimals)) * inSol : null;
 }
 async function curvePrice(mint: string, commitment = "confirmed"): Promise<number | null> {
   const c = curveCache.get(mint);
-  if (c) { const p = await readCurve(c.curve, c.decimals, commitment); return p === "notcurve" ? null : p; }
+  if (c) { const p = await readCurve(mint, c.curve, c.decimals, commitment); return p === "notcurve" ? null : p; }
   const la = await rawRpc<{ value: { address: string; decimals: number }[] }>("getTokenLargestAccounts", [mint, { commitment }]);
   for (const acc of la?.value?.slice(0, 3) ?? []) {
     const ta = await rawRpc<{ value: { data: { parsed?: { info?: { owner?: string } } } } | null }>("getAccountInfo", [acc.address, { encoding: "jsonParsed", commitment }]);
     const owner = ta?.value?.data?.parsed?.info?.owner;
     if (!owner) continue;
-    const p = await readCurve(owner, acc.decimals, commitment);
+    const p = await readCurve(mint, owner, acc.decimals, commitment);
     if (p === "notcurve") continue;
-    curveCache.set(mint, { curve: owner, decimals: acc.decimals });
     return p;
   }
   return null;
@@ -456,10 +511,11 @@ async function curvePrice(mint: string, commitment = "confirmed"): Promise<numbe
 async function dexPrice(mint: string): Promise<number | null> {
   try {
     const r = await fetch(`https://api.dexscreener.com/latest/dex/tokens/${mint}`, { signal: AbortSignal.timeout(5000) });
-    const pairs = ((await r.json()) as { pairs?: { baseToken?: { address?: string }; quoteToken?: { symbol?: string }; priceNative?: string; liquidity?: { usd?: number } }[] }).pairs ?? [];
-    const p = pairs.filter((x) => x.baseToken?.address === mint && x.quoteToken?.symbol === "SOL").sort((a, b) => (b.liquidity?.usd ?? 0) - (a.liquidity?.usd ?? 0))[0];
-    const v = Number(p?.priceNative);
-    return v > 0 ? v : null;
+    const pairs = ((await r.json()) as { pairs?: { baseToken?: { address?: string }; quoteToken?: { symbol?: string }; priceNative?: string; priceUsd?: string; liquidity?: { usd?: number } }[] }).pairs ?? [];
+    const p = pairs.filter((x) => x.baseToken?.address === mint && ["SOL", "USDC", "USDT"].includes(x.quoteToken?.symbol ?? "")).sort((a, b) => (b.liquidity?.usd ?? 0) - (a.liquidity?.usd ?? 0))[0]; // the biggest pool: small ones show stale prices
+    if (p?.quoteToken?.symbol === "SOL") return Number(p.priceNative) > 0 ? Number(p.priceNative) : null;
+    const usd = Number(p?.priceUsd) || (await tokenUsd(mint)), sol = usd ? await solUsd().catch(() => null) : null;
+    return usd && sol ? usd / sol : null;
   } catch { return null; }
 }
 /** Current price: Pump.fun curve first, then the latest real swap (100 recent txs), then DexScreener. */
@@ -600,7 +656,9 @@ interface PaperPos { tokens: number; solIn: number; buyPx: number; buySp: number
 interface Cicil { total: number; left: number; solIn: number; out: number; sells: number; pending: number; done: boolean; logged: boolean; seen: Set<string>; steps: string[]; /** what is recorded so far, and the sells still running (for a restart) */ snap: CicilSnap; todo: CicilTodo[] }
 interface Live { /** ms: our paper buy, and the current planned sell time (for the Telegram clock lines) */ entryMs?: number; sellAt?: number; pos: number; peak: number; firstBuy: number; ourEntry: number | null; peakSinceEntry: number; paper: PaperPos | null; sellTimer: NodeJS.Timeout | null; closed: boolean; holdRecorded: boolean; extended: boolean; /** realistic-model buy (resolves after the network delay) */ real?: Promise<RealBuy>; cicil?: Cicil; /** his last buy of this token (unix s) */ lastBuy?: number; /** ideal PnL in USD once the ideal position is closed (for the cicil comparison) */ idealPnl?: number;
   /** For a restart: his buy that opened the position, his txs already counted in pos, why we are selling / why extended, and what the realistic model recorded. */
-  buySig?: string; applied: Set<string>; sellWhy?: string; extWhy?: string; realRes?: RealBuy; realDone?: boolean; restored?: boolean }
+  buySig?: string; applied: Set<string>; sellWhy?: string; extWhy?: string; realRes?: RealBuy; realDone?: boolean; restored?: boolean;
+  /** Saringan: passed or rejected */
+  verdict?: Promise<{ verdict: Verdict; why: string }> }
 interface Target {
   w: string; tag: string; label: string; file: string;
   history: number[]; sizes: number[]; minUsd: number;
@@ -743,7 +801,7 @@ function updateMin(T: Target) {
 async function live(minutes: number) {
   const sp0 = await solUsd();
   const list = liveTargets();
-  console.log(`PAPER LIVE · ${list.length} target\n${rules}\n${realRules}\nCICIL: dicatat berdampingan · tiap caller jual X% posisinya, kita jual X% sisa kita (≥ 90% = semua) · sisa dijual saat jual otomatis (240 dtk + holder)\nSOL = $${sp0.toFixed(2)}${tg ? " · alert Telegram aktif" : ""}\naturan: token yang pernah dia beli diikuti lagi hanya jika dia tidak membelinya dalam ${+(REBUY_SEC / 3600).toFixed(2)} jam terakhir (dan kita tidak sedang pegang / membelinya < ${+(REBUY_SEC / 3600).toFixed(2)} jam lalu, termasuk lewat target lain)`);
+  console.log(`PAPER LIVE · ${list.length} target\n${rules}\n${realRules}\nCICIL: dicatat berdampingan · tiap caller jual X% posisinya, kita jual X% sisa kita (≥ 90% = semua) · sisa dijual saat jual otomatis (240 dtk + holder)\nSARINGAN: dicatat berdampingan · lolos jika ${filterRules}\nSOL = $${sp0.toFixed(2)}${tg ? " · alert Telegram aktif" : ""}\naturan: token yang pernah dia beli diikuti lagi hanya jika dia tidak membelinya dalam ${+(REBUY_SEC / 3600).toFixed(2)} jam terakhir (dan kita tidak sedang pegang / membelinya < ${+(REBUY_SEC / 3600).toFixed(2)} jam lalu, termasuk lewat target lain)`);
   const startedMs = Date.now();
   const saved = loadPositions(POSITIONS_FILE), control = loadControl(CONTROL_FILE);
   const targets: Target[] = [];
@@ -786,10 +844,11 @@ async function live(minutes: number) {
    * Books one closed trade: goal first (the sum and the mark that it is in there are one atomic write), then the CSV row.
    * If the process died in between, the sell is done again after the restart; the mark and the CSV check keep it from counting twice.
    */
-  const book = (v: "ideal" | "real" | "cicil", file: string, st: Live, mint: string, pnl: number, row: () => void) => {
+  const book = (T: Target, v: "ideal" | "real" | "cicil", file: string, st: Live, mint: string, pnl: number, row: () => void) => {
     const k = `${v}:${st.buySig ?? st.entryMs}:${mint}`;
     goal.counted ??= [];
     if (!goal.counted.includes(k)) { goal.counted.push(k); goal.counted.splice(0, goal.counted.length - 120); goalAdd(v, pnl); }
+    if (st.buySig) filterWrite({ time: new Date().toISOString(), label: T.label, wallet: T.w, mint, name: names.get(mint) ?? "", key: st.buySig, kind: v, value: pnl.toFixed(4) });
     const there = st.restored && readFileSync(file, "utf8").split("\n").some((l) => { const c = l.split(","); return c[1] === mint && c.slice(2).includes("SELL") && Date.parse(c[0] ?? "") >= (st.entryMs ?? 0); });
     if (!there) row();
   };
@@ -809,8 +868,15 @@ async function live(minutes: number) {
    * The RPC node can lag a fraction of a second at "processed", so a fresh event price bounds our fill:
    * we cannot buy cheaper than right after his buy, nor sell higher than right after his sell.
    */
-  const evPx = new Map<string, { px: number; at: number }>();
-  const freshHint = (mint: string) => { const h = evPx.get(mint); return h && Date.now() - h.at < 3000 ? h.px : null; };
+  const evPx = new Map<string, { vQuote: number; vTok: number; at: number }>();
+  const freshHint = (mint: string, ref: number) => {
+    const h = evPx.get(mint);
+    if (!h || Date.now() - h.at >= 3000) return null;
+    const q = curveCache.get(mint)?.quote, tok = h.vTok / 1e6; // Pump.fun tokens: 6 decimals
+    if (!q) { const px = h.vQuote / 1e9 / tok; return px > ref / 3 && px < ref * 3 ? px : null; } // pair unknown: only usable if it fits SOL
+    const dec = mintDecimals.get(q), inSol = q === WSOL ? 1 : quoteSol.get(q)?.v;
+    return dec !== undefined && inSol ? (h.vQuote / 10 ** dec / tok) * inSol : null;
+  };
   // ---- dry run: the same decisions as the realistic variant, with the real order simulated on the network ----
   const dry = process.env.PAPER_DRYRUN === "0" ? null : new DryRunner({
     rpc: async <R,>(method: string, params: unknown[]): Promise<R> => { // own calls: must not wait in the shared queue
@@ -869,7 +935,7 @@ async function live(minutes: number) {
     if (Math.random() < REAL.fail) return { ok: false, why: "tx tidak masuk blok", feeSol };
     const q = await withTimeout(latestPrice(mint), 10_000);
     let px = q?.price ?? decPx;
-    const h = freshHint(mint);
+    const h = freshHint(mint, px);
     if (h !== null && h > px) px = h;
     if (px > decPx * (1 + REAL.slipTol)) return { ok: false, why: `slippage > ${Math.round(REAL.slipTol * 100)}% (harga sudah naik ${pctSigned((px / decPx - 1) * 100)})`, feeSol };
     const solIn = USD / sp, mev = Math.random() * REAL.mev;
@@ -883,7 +949,7 @@ async function live(minutes: number) {
     const rb = st.real ? await st.real : null;
     if (st.realDone) return { text: "realistis: sudah dicatat", html: "🧪 <b>Realistis:</b> sudah dicatat" };
     if (!rb) return { text: "realistis: -", html: "🧪 <b>Realistis:</b> –" };
-    const tally = (pnl: number, row: () => void) => { T.rRealized += pnl; T.rN++; if (pnl > 0) T.rWins++; rRealized += pnl; rN++; if (pnl > 0) rWins++; book("real", T.rfile, st, mint, pnl, row); st.realDone = true; persist(); };
+    const tally = (pnl: number, row: () => void) => { T.rRealized += pnl; T.rN++; if (pnl > 0) T.rWins++; rRealized += pnl; rN++; if (pnl > 0) rWins++; book(T, "real", T.rfile, st, mint, pnl, row); st.realDone = true; persist(); };
     const totals = () => `🧪 [${esc(T.label)}] realistis: <b>${usdSigned(T.rRealized)}</b> (${T.rWins}/${T.rN}) · semua: <b>${usdSigned(rRealized)}</b> (${rWins}/${rN})`;
     if (!rb.ok) { // the buy never went through: only the fee is lost
       const pnl = -rb.feeSol * sp;
@@ -898,7 +964,7 @@ async function live(minutes: number) {
       if (tries < REAL.maxSellTries && Math.random() < REAL.fail) continue; // dropped: send again
       const q = await withTimeout(latestPrice(mint), 10_000);
       if (q) px = q.price;
-      const h = freshHint(mint);
+      const h = freshHint(mint, px);
       if (h !== null && h < px) px = h;
       break;
     }
@@ -943,7 +1009,7 @@ async function live(minutes: number) {
     const p = await priceOrLast(mint, 20_000);
     const sp = (await withTimeout(solUsd(), 6000)) ?? sp0;
     let px = p?.price ?? st.paper.buyPx, src = p?.src ?? "harga beli (tidak ada harga)";
-    const hs = freshHint(mint);
+    const hs = freshHint(mint, px);
     if (hs !== null && hs < px) { px = hs; src += "+event"; }
     const solOut = amt * px * (1 - FEE - SLIP);
     c.out += solOut;
@@ -958,7 +1024,7 @@ async function live(minutes: number) {
     const net = c.out - c.solIn - (1 + c.sells) * TX_COST, pnl = net * sp;
     T.cRealized += pnl; T.cN++; if (pnl > 0) T.cWins++;
     cRealized += pnl; cN++; if (pnl > 0) cWins++;
-    book("cicil", T.cfile, st, mint, pnl, () => clog(T, mint, "SELL", `${why} · cicil ${c.sells}x`, px, c.out, c.out * sp, pnl));
+    book(T, "cicil", T.cfile, st, mint, pnl, () => clog(T, mint, "SELL", `${why} · cicil ${c.sells}x`, px, c.out, c.out * sp, pnl));
     persist();
     const vsIdeal = st.idealPnl !== undefined ? ` · ideal ${usdSigned(st.idealPnl)} → selisih ${usdSigned(pnl - st.idealPnl)}` : "";
     say(`${pre(T)} CICIL SELESAI ${label(mint)}: ${c.sells}x jual (${c.steps.join(", ")}) · PnL ${usdSigned(pnl)}${vsIdeal} · cicil [${T.label}] ${usdSigned(T.cRealized)} (${T.cWins}/${T.cN}) · semua ${usdSigned(cRealized)} (${cWins}/${cN})`,
@@ -979,18 +1045,19 @@ async function live(minutes: number) {
     const p = await priceOrLast(mint, 20_000); // never wait forever: the position must always be closed and recorded
     const sp = (await withTimeout(solUsd(), 6000)) ?? sp0;
     if (!p) { say(`${pre(T)} PAPER SELL ${label(mint)} gagal: harga tidak tersedia`, `${tgHead("⚠️", T.label, "PAPER SELL GAGAL")}\n${tgTokShort(mint)}\nHarga tidak tersedia`); return; }
-    const hs = freshHint(mint);
+    const hs = freshHint(mint, p.price);
     if (hs !== null && hs < p.price) { p.price = hs; p.src += "+event"; }
     const solOut = st.paper.tokens * p.price * (1 - FEE - SLIP);
     const net = solOut - st.paper.solIn - 2 * TX_COST;
     realized += net * sp; n++; if (net > 0) wins++;
     T.realized += net * sp; T.n++; if (net > 0) T.wins++;
-    book("ideal", T.file, st, mint, net * sp, () => log(T, mint, "SELL", why, p.price, solOut, solOut * sp, net * sp));
+    book(T, "ideal", T.file, st, mint, net * sp, () => log(T, mint, "SELL", why, p.price, solOut, solOut * sp, net * sp));
     st.idealPnl = net * sp;
     persist();
     const drying = drySell(T, mint, st.buySig ?? "", sp, p.price).catch((e) => { console.log(`[uji kering] ${(e as Error).message}`); return null; });
     const rr = await realExit(T, st, mint, why, p.price, sp);
     const dr = await Promise.race([drying, sleep(8000).then(() => ({ text: "uji kering: masih diproses", html: "🧾 <b>Uji kering:</b> masih diproses, lihat /kering" }))]);
+    const fv = st.verdict ? await withTimeout(st.verdict, 3000) : null;
     const chg = ((p.price / st.paper.buyPx - 1) * 100).toFixed(1);
     const entry = fmtPx(mint, st.paper.buyPx, st.paper.buySp), exit = fmtPx(mint, p.price, sp);
     say(
@@ -1011,6 +1078,7 @@ async function live(minutes: number) {
         "",
         rr.html,
         ...(dr ? [dr.html] : []),
+        ...(fv ? [`🔎 <b>Saringan:</b> ${esc(fv.verdict)}${fv.why ? ` · ${esc(fv.why)}` : ""}`] : []),
         tgLinks(mint),
       ].join("\n"),
     );
@@ -1111,7 +1179,7 @@ async function live(minutes: number) {
         const p = await withTimeout(latestPrice(mint), 20_000);
         const sp = (await withTimeout(solUsd(), 6000)) ?? sp0;
         if (!p) { say(`${pre(T)} PAPER BUY ${label(mint)} gagal: harga tidak tersedia`, `${tgHead("⚠️", T.label, "PAPER BUY GAGAL")}\n${tgTokShort(mint)}\nHarga tidak tersedia`); return; }
-        const hb = freshHint(mint);
+        const hb = freshHint(mint, p.price);
         if (hb !== null && hb > p.price) { p.price = hb; p.src += "+event"; }
         if (gone()) { say(`${pre(T)} PAPER BUY ${label(mint)} dibatalkan: caller sudah jual sebelum kita beli`, cancelHtml()); return; }
         if (control.stopped) { say(`${pre(T)} PAPER BUY ${label(mint)} dibatalkan: trader dihentikan`, `${tgHead("⛔", T.label, "PAPER BUY BATAL")}\n${tgTokShort(mint)}\nTrader dihentikan`); return; }
@@ -1125,9 +1193,17 @@ async function live(minutes: number) {
         s.sellAt = Date.now() + sellIn;
         log(T, mint, "BUY", `+${DELAY}s`, p.price, solIn, USD, "");
         persist();
-        const h0 = await holderCount(mint);
+        const asked = holderCount(mint), entryS = Date.now() / 1000;
+        s.verdict = (async () => {
+          const need = FILTER.minHolders[T.label] !== undefined, [ageSec, h] = await Promise.all([tokenAge(mint, entryS, FILTER.minAgeSec), asked]);
+          const holders = h ?? (need ? await holderCount(mint) : null), j = judge(FILTER, { label: T.label, ageSec, holders });
+          filterWrite({ time: new Date().toISOString(), label: T.label, wallet: T.w, mint, name: names.get(mint) ?? "", key: s.buySig ?? "", kind: "cek", value: j.verdict, why: j.why, holders: holders ?? "", ageSec: ageSec !== null ? Math.round(ageSec) : "" });
+          console.log(`${pre(T)} saringan ${label(mint)}: ${j.verdict}${j.why ? ` (${j.why})` : ""}`);
+          return j;
+        })();
+        const h0 = await asked;
         const hTxt = h0 !== null ? `${h0} holder` : "holder ?";
-        const rb = await s.real;
+        const rb = await s.real, fv = await withTimeout(s.verdict, 5000);
         const realBuyHtml = rb.ok
           ? `🧪 Realistis: entry ${tgPx(mint, rb.px, sp)} (${pctSigned((rb.px / p.price - 1) * 100)} vs ideal, masuk ${rb.latS.toFixed(1)} dtk)`
           : `🧪 Realistis: beli <b>GAGAL</b> (${esc(rb.why)})`;
@@ -1140,6 +1216,7 @@ async function live(minutes: number) {
             `📍 Entry: ${tgPx(mint, p.price, sp)}`,
             realBuyHtml,
             `👥 ${h0 !== null ? `<b>${h0}</b> holder` : "holder ?"}${h0 !== null && HOLDER_EXTRA > 0 && holderExtra(h0) ? ` → kalau tetap begini, jual ditunda +${Math.round(holderExtra(h0)![1] / 60)} mnt` : ""}`,
+            `🔎 Saringan: ${fv ? `<b>${fv.verdict}</b>${fv.why ? ` · ${esc(fv.why)}` : ""}` : "masih dicek"}`,
             `🕐 Masuk <b>${clock(s.entryMs)}</b> ${TZ_LBL}`,
             `⏰ Jual otomatis jam <b>${clock(s.sellAt)}</b> (${Math.round(sellIn / 1000)} dtk lagi) atau saat caller jual`,
             ...(HOLDER_EXTRA > 0 ? [`<i>Perpanjangan: ${esc(holderTierTxt.replace(/ jika holder /g, " "))}</i>`] : []),
@@ -1262,7 +1339,7 @@ async function live(minutes: number) {
   const onFast = (T: Target, ev: { mint: string; sol: number; tok: number; isBuy: boolean; ts: number; sig: string; vSol: number; vTok: number }) => {
     const lag = Math.max(0, Date.now() / 1000 - ev.ts);
     lags.push(lag);
-    if (ev.vSol > 0 && ev.vTok > 0) evPx.set(ev.mint, { px: ev.vSol / 1e9 / (ev.vTok / 1e6), at: Date.now() }); // Pump.fun tokens: 6 decimals
+    if (ev.vSol > 0 && ev.vTok > 0) evPx.set(ev.mint, { vQuote: ev.vSol, vTok: ev.vTok, at: Date.now() });
     const st = T.state.get(ev.mint);
     if (!ev.isBuy) T.soldAt.set(ev.mint, Math.max(T.soldAt.get(ev.mint) ?? 0, ev.ts));
     if (!T.ready && !st) return; // the confirmed path keeps it for later
@@ -1413,6 +1490,21 @@ async function live(minutes: number) {
         ...(un ? [`❔ ${un} trade tidak teruji, tidak dihitung`] : []),
       ].join("\n");
     });
+    tg.command("saringan", async () => {
+      const f = filterSummary(), all = f.counts.lolos + f.counts.ditolak + f.counts["tidak teruji"];
+      const line = (nm: string, t: Tally, top = false) => `• ${nm}: <b>${usdSigned(t.pnl)}</b> · ${t.wins}/${t.n} menang${top && t.n > 3 ? ` · tanpa 3 terbaik ${usdSigned(t.noTop3)}` : ""}`;
+      const group = (g: typeof f.passed, top: boolean) => [line("Ideal", g.ideal, top), line("Realistis", g.real, top), line("Cicil", g.cicil, top), line("Uji kering", g.dry, top)];
+      return [
+        "🔎 <b>Saringan</b> (trade yang sama, hanya dipisah)",
+        `Syarat lolos: ${esc(filterRules)}`,
+        ...(all ? [
+          "", `✅ <b>Lolos: ${f.counts.lolos} trade</b>`, ...group(f.passed, true),
+          "", `🚫 <b>Ditolak: ${f.counts.ditolak} trade</b>`, ...group(f.rejected, false),
+          ...(f.counts["tidak teruji"] ? ["", `❔ ${f.counts["tidak teruji"]} trade tidak teruji (data tidak terbaca), tidak dihitung`] : []),
+          "", "<i>Nilai setelah 30-50 trade lolos.</i>",
+        ] : ["Belum ada trade. Dicatat mulai pembelian paper berikutnya."]),
+      ].join("\n");
+    });
     tg.command("target", async (args) => {
       if ((args[0] ?? "").toLowerCase() === "reset") {
         const { done, counted: _counted, ...old } = goal;
@@ -1430,7 +1522,7 @@ async function live(minutes: number) {
         `<i>/target reset → simpan yang lama, mulai target baru</i>`,
       ].join("\n");
     });
-    tg.command("help", async () => "🤖 <b>Perintah paper trader</b>\n/sell <i>nama_token</i> → jual paksa posisi itu sekarang\n/posisi → daftar posisi terbuka\n/status → keadaan trader\n/kering → hasil uji kering (order asli, tidak dikirim)\n/stop → berhenti beli token baru (posisi terbuka tetap dijaga)\n/darurat → berhenti beli dan jual semua sekarang\n/lanjut → mulai beli lagi\n/target → progres target untung $" + goal.goalUsd + "\n/help → bantuan ini");
+    tg.command("help", async () => "🤖 <b>Perintah paper trader</b>\n/sell <i>nama_token</i> → jual paksa posisi itu sekarang\n/posisi → daftar posisi terbuka\n/status → keadaan trader\n/kering → hasil uji kering (order asli, tidak dikirim)\n/saringan → hasil trade yang lolos dan yang ditolak saringan\n/stop → berhenti beli token baru (posisi terbuka tetap dijaga)\n/darurat → berhenti beli dan jual semua sekarang\n/lanjut → mulai beli lagi\n/target → progres target untung $" + goal.goalUsd + "\n/help → bantuan ini");
     void tg.startPolling();
   }
   console.log(`TARGET $${goal.goalUsd} (gabungan, tersimpan di ${GOAL_FILE}, sejak ${goal.since.slice(0, 16)}): ideal ${usdSigned(goal.ideal)} (${goal.n} trade) · realistis ${usdSigned(goal.real)} · cicil ${usdSigned(goal.cicil)}`);
@@ -1478,6 +1570,11 @@ if (MODE === "live") {
   process.on("exit", (code) => console.error(`[exit] proses berhenti dengan kode ${code}`));
 }
 if (MODE === "live") await live(ARG);
+else if (MODE === "umur") { // npm run paper -- umur <mint>: what the filter sees for one token
+  const mint = process.argv[3] ?? "", t = Date.now(), [age, h] = await Promise.all([tokenAge(mint, t / 1000, FILTER.minAgeSec), holderCount(mint)]);
+  console.log(mint, "umur ≥", age !== null ? fmtDur(age) : "?", "·", h, "holder ·", Date.now() - t, "ms");
+  process.exit(0);
+}
 else if (MODE === "check") { // npm run paper -- check <signature>: would the live filters follow this buy?
   const sig = process.argv[3] ?? "";
   const tx = await provider.getTransaction(sig);
