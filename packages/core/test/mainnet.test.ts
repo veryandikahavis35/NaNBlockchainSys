@@ -1,0 +1,194 @@
+import { createPublicKey, verify } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync, chmodSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { MainnetBook, MainnetTrader, base58, base58Decode, closeAccountTx, dayKey, loadWallet, parseTx, signTx, walletFromSeed, type MainnetWallet } from "../src/index.ts";
+
+// RFC 8032 test vector 1
+const SEED = Buffer.from("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", "hex");
+const PUB = Buffer.from("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", "hex");
+const okSig = (w: MainnetWallet, msg: Buffer, sig: Buffer) =>
+  verify(null, msg, createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), base58Decode(w.address)]), format: "der", type: "spki" }), sig);
+
+/** A minimal v0 transaction: `signers` required signatures, keys[0..] = the given addresses, then one more key. */
+function fakeTx(keys: string[], required: number): string {
+  const msg = Buffer.concat([Buffer.from([0x80, required, 0, 1, keys.length + 1]), ...keys.map(base58Decode), Buffer.alloc(32, 5), Buffer.alloc(32, 9), Buffer.from([0, 0])]);
+  return Buffer.concat([Buffer.from([required]), Buffer.alloc(64 * required), msg]).toString("base64");
+}
+const dirs: string[] = [];
+afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
+const tmp = () => { const d = mkdtempSync(join(tmpdir(), "mainnet-")); dirs.push(d); return d; };
+
+describe("wallet", () => {
+  it("derives the address from the seed (RFC 8032 vector) and signs verifiably", () => {
+    const w = walletFromSeed(SEED);
+    expect(w.address).toBe(base58(PUB));
+    expect(okSig(w, Buffer.from("halo"), w.sign(Buffer.from("halo")))).toBe(true);
+    expect(JSON.stringify(w)).not.toContain(SEED.toString("hex").slice(0, 8)); // nothing of the seed is visible on the object
+    expect(Object.keys(w).sort()).toEqual(["address", "sign"]);
+  });
+  it("loads a keypair file and refuses broken ones without echoing their content", () => {
+    const d = tmp(), f = join(d, "w.json"), g = join(d, "beda.json"), h = join(d, "rusak.json");
+    writeFileSync(f, JSON.stringify([...SEED, ...PUB])); chmodSync(f, 0o440);
+    expect(loadWallet(f).address).toBe(base58(PUB));
+    writeFileSync(g, JSON.stringify([...SEED, ...Buffer.alloc(32, 1)]));
+    expect(() => loadWallet(g)).toThrow(/tidak cocok/);
+    writeFileSync(h, "[1,2,3]");
+    expect(() => loadWallet(h)).toThrow(/tidak valid/);
+    try { loadWallet(h); } catch (e) { expect((e as Error).message).not.toContain("1,2,3"); }
+    expect(() => loadWallet(join(d, "nope.json"))).toThrow(/tidak ada/);
+  });
+  it.skipIf(process.platform === "win32")("refuses a key file that every user can read", () => {
+    const d = tmp(), f = join(d, "w.json");
+    writeFileSync(f, JSON.stringify([...SEED, ...PUB])); chmodSync(f, 0o644);
+    expect(() => loadWallet(f)).toThrow(/chmod/);
+  });
+});
+
+describe("signing", () => {
+  const w = walletFromSeed(SEED), other = base58(Buffer.alloc(32, 7));
+  it("signs a transaction whose only signer is the wallet", () => {
+    const s = signTx(fakeTx([w.address], 1), w), b = Buffer.from(s.tx, "base64"), p = parseTx(b);
+    expect(p.signers).toEqual([w.address]);
+    expect(okSig(w, p.message, b.subarray(1, 65))).toBe(true);
+    expect(s.sig).toBe(base58(b.subarray(1, 65)));
+  });
+  it("refuses a transaction paid by someone else, or needing a second signer", () => {
+    expect(() => signTx(fakeTx([other], 1), w)).toThrow(/bukan untuk dompet/);
+    expect(() => signTx(fakeTx([w.address, other], 2), w)).toThrow(/bukan untuk dompet/);
+  });
+  it("builds a signed close-account transaction for the wallet", () => {
+    const c = closeAccountTx(w, base58(Buffer.alloc(32, 3)), "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", base58(Buffer.alloc(32, 4))), b = Buffer.from(c.tx, "base64"), p = parseTx(b);
+    expect(p.signers).toEqual([w.address]);
+    expect(okSig(w, p.message, b.subarray(1, 65))).toBe(true);
+    expect(p.message.at(-1)).toBe(9); // CloseAccount
+  });
+});
+
+describe("MainnetBook", () => {
+  const limits = { usd: 3, dailyLossUsd: 10, maxOpen: 1, reserveSol: 0.02 };
+  const pos = (key: string) => ({ key, label: "D4CS", mint: "M", name: "", state: "open" as const, at: 0, buySig: null, usd: 3, lamports: 0, sp: 100 });
+  it("is OFF after every start, keeps positions and the day's loss on disk", () => {
+    const f = join(tmp(), "m.json"); let now = Date.parse("2026-12-18T03:00:00Z");
+    const a = new MainnetBook(f, limits, () => now);
+    expect(a.refuse(1, 0.03)).toMatch(/mati/);
+    a.enabled = true;
+    expect(a.refuse(1, 0.03)).toBeNull();
+    a.open(pos("k1"));
+    expect(a.refuse(1, 0.03)).toMatch(/maksimal 1/);
+    expect(a.close("k1", -4)).toBe(false);
+    const b = new MainnetBook(f, limits, () => now);
+    expect(b.enabled).toBe(false);
+    expect(b.data.pnlUsd).toBe(-4);
+    b.enabled = true; b.open(pos("k2"));
+    expect(new MainnetBook(f, limits, () => now).get("k2")?.key).toBe("k2");
+    expect(b.close("k2", -6)).toBe(true); // reaches -10: the close that hits the limit says so
+    expect(b.refuse(1, 0.03)).toMatch(/batas rugi harian/);
+    now += 24 * 3_600_000; // next WIB day: the limit starts over
+    expect(b.refuse(1, 0.03)).toBeNull();
+    expect(b.data.pnlUsd).toBe(0);
+  });
+  it("needs the trade plus a fee reserve in the wallet", () => {
+    const b = new MainnetBook(join(tmp(), "m.json"), limits); b.enabled = true;
+    expect(b.refuse(0.04, 0.03)).toMatch(/kurang/);
+    expect(b.refuse(null, 0.03)).toMatch(/tidak terbaca/);
+    expect(b.refuse(0.06, 0.03)).toBeNull();
+  });
+  it("counts days in WIB", () => {
+    expect(dayKey(Date.parse("2026-12-18T16:59:00Z"))).toBe("2026-12-18");
+    expect(dayKey(Date.parse("2026-12-18T17:00:00Z"))).toBe("2026-12-19");
+  });
+});
+
+// ---------------------------------------------------------------- trader against a fake chain
+const MINT = base58(Buffer.alloc(32, 11)), ACC = base58(Buffer.alloc(32, 12)), TOKEN_PROG = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", WS = "So11111111111111111111111111111111111111112";
+interface Chain { tokens: bigint; lamports: number; height: number; sent: Map<string, number>; txs: Map<string, { err: unknown; pre: number; post: number; preT: bigint; postT: bigint }>; plan: ("land" | "fail" | "drop" | "lost")[] }
+function fakeChain(w: MainnetWallet, c: Chain) {
+  const rpc = async <T,>(m: string, p: unknown[]): Promise<T> => {
+    const r = (x: unknown) => x as T;
+    if (m === "getBalance") return r({ value: c.lamports });
+    if (m === "getTokenAccountsByOwner") return r({ value: [{ pubkey: ACC, account: { owner: TOKEN_PROG, data: { parsed: { info: { tokenAmount: { amount: String(c.tokens), decimals: 6 } } } } } }] });
+    if (m === "getLatestBlockhash") return r({ value: { blockhash: base58(Buffer.alloc(32, 8)), lastValidBlockHeight: c.height + 150 } });
+    if (m === "getBlockHeight") { c.height += 60; return r(c.height); }
+    if (m === "sendTransaction") {
+      const b = Buffer.from(p[0] as string, "base64"), sig = base58(b.subarray(1, 65));
+      if (!c.sent.has(sig)) {
+        const what = c.plan.shift() ?? "land", msg = parseTx(b).message, isClose = msg.at(-1) === 9 && msg[0] === 1;
+        const pre = c.lamports, preT = c.tokens;
+        if (what === "land" || what === "lost") {
+          if (isClose) c.lamports += 2_039_280 - 5000;
+          else if (c.tokens === 0n) { c.lamports -= 30_000_000 + 505_000 + 2_039_280; c.tokens = 1_000_000_000n; }
+          else { c.lamports += 33_000_000 - 505_000; c.tokens = 0n; }
+          if (what === "land") c.txs.set(sig, { err: null, pre, post: c.lamports, preT, postT: c.tokens });
+          else c.txs.set("hidden" + sig, { err: null, pre, post: c.lamports, preT, postT: c.tokens }); // landed, but its status cannot be read
+        } else if (what === "fail") { c.lamports -= 505_000; c.txs.set(sig, { err: { InstructionError: [0, { Custom: 6001 }] }, pre, post: c.lamports, preT, postT: c.tokens }); }
+      }
+      c.sent.set(sig, (c.sent.get(sig) ?? 0) + 1);
+      return r(sig);
+    }
+    if (m === "getSignatureStatuses") { if (c.txs.has("hidden" + (p[0] as string[])[0]!)) throw new Error("RPC sibuk"); const t = c.txs.get((p[0] as string[])[0]!); return r({ value: [t ? { err: t.err, confirmationStatus: "confirmed" } : null] }); }
+    if (m === "getTransaction") {
+      const t = c.txs.get(p[0] as string) ?? c.txs.get("hidden" + (p[0] as string)); if (!t) return r(null);
+      const bal = (n: bigint) => [{ mint: MINT, owner: w.address, uiTokenAmount: { amount: String(n), decimals: 6 } }];
+      return r({ meta: { err: t.err, fee: 505_000, preBalances: [t.pre], postBalances: [t.post], preTokenBalances: bal(t.preT), postTokenBalances: bal(t.postT), logMessages: t.err ? ["Program log: slippage"] : [] }, transaction: { message: { accountKeys: [{ pubkey: w.address }] } } });
+    }
+    throw new Error("rpc " + m);
+  };
+  const fetchFn = (async (url: string) => {
+    const body = (o: unknown) => new Response(JSON.stringify(o), { status: 200 });
+    if (url.includes("/quote")) return body({ outAmount: "1", routePlan: [{ swapInfo: { label: "Pump.fun" } }] });
+    const tx = Buffer.from(fakeTx([w.address], 1), "base64"); tx.writeUInt32LE(Math.floor(Math.random() * 2 ** 32), tx.length - 40); // fresh message per order
+    return body({ swapTransaction: tx.toString("base64"), lastValidBlockHeight: c.height + 150 });
+  }) as typeof fetch;
+  return new MainnetTrader({ rpc, wallet: w, fetchFn, pollMs: 1, retryMs: 4, sellWindowMs: 200, landTimeoutMs: 50 });
+}
+const chain = (plan: Chain["plan"] = []): Chain => ({ tokens: 0n, lamports: 1e9, height: 1000, sent: new Map(), txs: new Map(), plan });
+
+describe("MainnetTrader", () => {
+  const w = walletFromSeed(SEED);
+  it("buys once, reads what the wallet paid and got", async () => {
+    const c = chain(), t = fakeChain(w, c), r = await t.buy(MINT, 0.03);
+    expect(r).toMatchObject({ status: "ok", tokensRaw: 1_000_000_000n, lamports: -(30_000_000 + 505_000 + 2_039_280) });
+    expect(c.sent.size).toBe(1);
+  });
+  it("a buy that cannot land any more is a failure, and is not re-built", async () => {
+    const c = chain(["drop"]), r = await fakeChain(w, c).buy(MINT, 0.03);
+    expect(r.status).toBe("fail");
+    expect(c.sent.size).toBe(1); // re-sent maybe, but always the same signed transaction
+    expect(c.tokens).toBe(0n);
+  });
+  it("a buy refused on chain costs its fee", async () => {
+    const r = await fakeChain(w, chain(["fail"])).buy(MINT, 0.03);
+    expect(r).toMatchObject({ status: "fail", lamports: -505_000 });
+    expect((r as { why: string }).why).toMatch(/slippage/);
+  });
+  it("sells everything, retries after a failure, and closes the empty account", async () => {
+    const c = chain(), t = fakeChain(w, c);
+    await t.buy(MINT, 0.03);
+    c.plan.push("fail");
+    const s = await t.sell(MINT);
+    expect(s).toMatchObject({ status: "ok", tries: 2, lamports: 33_000_000 - 505_000 - 505_000 });
+    expect(s.status === "ok" && s.closed?.lamports).toBe(2_039_280 - 5000);
+    expect(c.tokens).toBe(0n);
+  });
+  it("a sell that landed unseen is read back, not sold twice", async () => {
+    const c = chain(), t = fakeChain(w, c);
+    await t.buy(MINT, 0.03);
+    c.plan.push("lost");
+    const s = await t.sell(MINT);
+    expect(s.status).toBe("ok");
+    expect([...c.sent.keys()].length).toBe(3); // buy, the one sell, the close
+  });
+  it("an empty wallet has nothing to sell", async () => {
+    expect((await fakeChain(w, chain()).sell(MINT)).status).toBe("empty");
+  });
+  it("gives up selling after the window and reports why", async () => {
+    const c = chain(), t = fakeChain(w, c);
+    await t.buy(MINT, 0.03);
+    c.plan.push(...Array(50).fill("fail"));
+    const s = await t.sell(MINT);
+    expect(s.status).toBe("fail");
+    expect(c.tokens).toBe(1_000_000_000n);
+  });
+});

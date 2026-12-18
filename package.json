@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.0.1",
   "type": "module",
-  "description": "Local Solana wallet intelligence bot. Phase 0: monitor-only skeleton. No signing, no live trading.",
+  "description": "Solana wallet intelligence bot: monitor and paper copy-trader. API and worker never sign; only the paper trader signs, for MAINNET_LABELS after /mainnetlanjut, with its own small wallet.",
   "workspaces": [
     "packages/*",
     "apps/*"

@@ -3,7 +3,9 @@
 #   sudo bash setup-vps.sh pasang   install Node + code + .env + service (does NOT start the trader)
 #   sudo bash setup-vps.sh perbarui  new code for a running trader; goes back to the old code if it does not start
 #   sudo bash setup-vps.sh pindah   put the targets/ data in place, then start the trader
-# Paper trading only: no private key, no signing, and no port is opened.
+#   sudo bash setup-vps.sh dompet   make the bot's own wallet for MAINNET (once); prints only its address
+# No port is opened. Paper trading, except MAINNET: after "dompet" and the user's /mainnetlanjut on Telegram the trader
+# also trades D4CS with real money from that wallet (see scripts/paper-caller.ts). The key file never leaves the VPS.
 set -euo pipefail
 
 APP="${APP:-/opt/solbot}"
@@ -63,7 +65,7 @@ pasang() {
   timedatectl set-ntp true 2>/dev/null || true
   cat > "/etc/systemd/system/$SVC.service" <<EOF
 [Unit]
-Description=Solana paper trader (simulasi, tanpa signing)
+Description=Solana paper trader (+ mainnet D4CS bila dinyalakan lewat Telegram)
 Wants=network-online.target
 After=network-online.target
 StartLimitIntervalSec=0
@@ -122,6 +124,33 @@ pindah() {
   echo "PINDAH SELESAI. Trader jalan di VPS dan menyala sendiri setelah VPS restart."
 }
 
+# The bot's own wallet for MAINNET: a new random key, readable only by root and the service, never printed.
+dompet() {
+  local d=/etc/solbot f=/etc/solbot/mainnet-wallet.json addr
+  [ -x "$NODE_DIR/bin/node" ] || die "jalankan 1-pasang.ps1 dulu"
+  id "$SVC" >/dev/null 2>&1 || die "user $SVC belum ada; jalankan 1-pasang.ps1 dulu"
+  [ -e "$f" ] && die "dompet sudah ada ($f); tidak ditimpa supaya isinya tidak hilang"
+  install -d -m 750 -o root -g "$SVC" "$d"
+  addr="$(umask 077; F="$f" "$NODE_DIR/bin/node" -e '
+    const { generateKeyPairSync } = require("node:crypto"), fs = require("node:fs");
+    const j = generateKeyPairSync("ed25519").privateKey.export({ format: "jwk" });
+    const d = Buffer.from(j.d, "base64url"), x = Buffer.from(j.x, "base64url");
+    fs.writeFileSync(process.env.F, JSON.stringify([...d, ...x]), { flag: "wx", mode: 0o400 });
+    d.fill(0);
+    const A = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    let n = BigInt("0x" + x.toString("hex")), o = "";
+    while (n) { o = A[Number(n % 58n)] + o; n /= 58n; }
+    for (const b of x) { if (b) break; o = "1" + o; }
+    process.stdout.write(o);')" || die "dompet gagal dibuat"
+  chown "root:$SVC" "$f"; chmod 440 "$f"
+  echo "DOMPET DIBUAT. Alamatnya (boleh dibagikan, untuk mengisi SOL):"
+  echo
+  echo "  $addr"
+  echo
+  echo "Kunci rahasianya ada di $f dan tidak ditampilkan."
+  echo "Isi alamat itu dengan SOL, lalu: sudo systemctl restart $SVC (saat tidak ada posisi terbuka), lalu /mainnetlanjut di Telegram."
+}
+
 # Tokens bought since the trader started whose sell is not in all three CSVs yet (only for version 1, which lost them in a restart).
 open_mints() {
   local f t m g
@@ -151,6 +180,15 @@ perbarui() {
       sleep "$STEP"; left=$((left - STEP))
     done
   fi
+  # Real-money positions survive a restart too, but a sell must not wait for one: update only when there is none.
+  if systemctl is-active --quiet "$SVC"; then
+    left=$WAIT
+    while grep -q '"mint"' "$APP/targets/mainnet.json" 2>/dev/null; do
+      [ "$left" -gt 0 ] || die "masih ada posisi uang asli; belum diperbarui, trader lama tetap jalan. Ulangi nanti."
+      echo "Menunggu posisi uang asli selesai"
+      sleep "$STEP"; left=$((left - STEP))
+    done
+  fi
   # shellcheck disable=SC2086
   tar -czf "$APP/kode-sebelum.tgz" -C "$APP" $KODE
   cp -a "$APP/targets/paper-goal.json" "$APP/paper-goal.sebelum.json" 2>/dev/null || true
@@ -175,5 +213,6 @@ case "${1:-}" in
   pasang) pasang ;;
   pindah) pindah ;;
   perbarui) perbarui ;;
-  *) die "pakai: setup-vps.sh pasang|pindah|perbarui" ;;
+  dompet) dompet ;;
+  *) die "pakai: setup-vps.sh pasang|pindah|perbarui|dompet" ;;
 esac

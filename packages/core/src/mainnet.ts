@@ -1,0 +1,378 @@
+/**
+ * MAINNET: real swaps with the bot's own wallet. Approved by the user on 2026-12-18 as stage 3 (signer + risk limits),
+ * for one target only, OFF after every start and switched on by the user from Telegram. The rest of the project stays
+ * no-signing (loadConfig still refuses LIVE_TRADING_ENABLED / SIGNING_ENABLED for the API and worker).
+ *
+ * Safety rules kept in this file:
+ *  - The secret key is read from a file the user made on the VPS. It is held only inside a closure that signs;
+ *    it is never logged, returned, sent anywhere or written back.
+ *  - A transaction is signed only when the bot's wallet is its single signer and pays its fee.
+ *  - A buy is never sent twice: a buy whose fate is unknown counts as possibly bought until the wallet shows otherwise.
+ */
+import { createPrivateKey, createPublicKey, sign as edSign } from "node:crypto";
+import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, statSync, writeSync } from "node:fs";
+import { WSOL_MINT } from "./dex-programs.ts";
+import { base58 } from "./swap-price.ts";
+import { simError } from "./dry-run.ts";
+
+const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+export function base58Decode(s: string): Buffer {
+  let n = 0n;
+  for (const ch of s) { const i = B58.indexOf(ch); if (i < 0) throw new Error("alamat tidak valid"); n = n * 58n + BigInt(i); }
+  let hex = n.toString(16); if (hex.length % 2) hex = "0" + hex;
+  const body = n === 0n ? Buffer.alloc(0) : Buffer.from(hex, "hex");
+  let zeros = 0; for (const ch of s) { if (ch !== "1") break; zeros++; }
+  return Buffer.concat([Buffer.alloc(zeros), body]);
+}
+
+// ---------------------------------------------------------------- wallet
+
+export interface MainnetWallet {
+  readonly address: string;
+  /** ed25519 signature of `message`. */
+  sign(message: Buffer): Buffer;
+}
+
+/** Wallet from an ed25519 secret (32-byte seed). The seed stays inside the returned closure. */
+export function walletFromSeed(seed: Uint8Array): MainnetWallet {
+  if (seed.length !== 32) throw new Error("kunci dompet tidak valid");
+  const key = createPrivateKey({ key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), Buffer.from(seed)]), format: "der", type: "pkcs8" });
+  const pub = Buffer.from(createPublicKey(key).export({ format: "jwk" }).x!, "base64url");
+  const address = base58(pub);
+  return Object.freeze({ address, sign: (m: Buffer) => edSign(null, m, key) });
+}
+
+/**
+ * Loads a Solana keypair file (JSON array of 64 numbers: seed + public key), as written by `solana-keygen` or
+ * deploy/buat-dompet.sh. Refuses a file that other users of the machine can read, or whose two halves do not match.
+ * Errors never contain the file's content.
+ */
+export function loadWallet(path: string): MainnetWallet {
+  if (!existsSync(path)) throw new Error(`file dompet tidak ada (${path})`);
+  if (process.platform !== "win32" && (statSync(path).mode & 0o007) !== 0) throw new Error("file dompet bisa dibaca semua user: jalankan chmod 440");
+  let arr: unknown;
+  try { arr = JSON.parse(readFileSync(path, "utf8")); } catch { throw new Error("file dompet tidak bisa dibaca"); }
+  if (!Array.isArray(arr) || arr.length !== 64 || !arr.every((x) => Number.isInteger(x) && x >= 0 && x <= 255)) throw new Error("isi file dompet tidak valid");
+  const bytes = Uint8Array.from(arr as number[]);
+  const w = walletFromSeed(bytes.subarray(0, 32));
+  if (base58(bytes.subarray(32, 64)) !== w.address) throw new Error("file dompet rusak: kunci publik tidak cocok");
+  bytes.fill(0);
+  return w;
+}
+
+// ---------------------------------------------------------------- transactions
+
+function readU16(b: Buffer, o: number): [number, number] {
+  let v = 0, s = 0, i = o;
+  for (;;) { const x = b[i++]!; v |= (x & 0x7f) << s; if (!(x & 0x80)) break; s += 7; if (s > 14) throw new Error("transaksi tidak dikenali"); }
+  return [v, i];
+}
+const writeU16 = (n: number): Buffer => { const out: number[] = []; let v = n; for (;;) { const x = v & 0x7f; v >>= 7; if (v) out.push(x | 0x80); else { out.push(x); break; } } return Buffer.from(out); };
+
+/** Layout of a serialized transaction: signature slots, the message and its required signers. */
+export function parseTx(tx: Buffer): { sigCount: number; sigStart: number; message: Buffer; required: number; signers: string[] } {
+  const [sigCount, sigStart] = readU16(tx, 0);
+  const msgStart = sigStart + sigCount * 64;
+  if (sigCount < 1 || msgStart >= tx.length) throw new Error("transaksi tidak dikenali");
+  const message = tx.subarray(msgStart);
+  let o = message[0]! & 0x80 ? 1 : 0; // versioned message: one prefix byte
+  const required = message[o]!;
+  o += 3;
+  const [nKeys, k0] = readU16(message, o);
+  if (required < 1 || required > nKeys || k0 + nKeys * 32 > message.length) throw new Error("transaksi tidak dikenali");
+  const signers = Array.from({ length: required }, (_, i) => base58(message.subarray(k0 + i * 32, k0 + (i + 1) * 32)));
+  return { sigCount, sigStart, message, required, signers };
+}
+
+/** Signs a transaction built by the swap API. Only if the wallet is its one and only signer (and so its fee payer). */
+export function signTx(txBase64: string, w: MainnetWallet): { tx: string; sig: string } {
+  const tx = Buffer.from(txBase64, "base64");
+  const p = parseTx(tx);
+  if (p.required !== 1 || p.sigCount !== 1 || p.signers[0] !== w.address) throw new Error("transaksi bukan untuk dompet bot ini: tidak ditandatangani");
+  const sig = w.sign(p.message);
+  sig.copy(tx, p.sigStart);
+  return { tx: tx.toString("base64"), sig: base58(sig) };
+}
+
+/** A signed legacy transaction that closes an empty token account and gives its rent back to the wallet. */
+export function closeAccountTx(w: MainnetWallet, account: string, tokenProgram: string, blockhash: string): { tx: string; sig: string } {
+  const keys = [w.address, account, tokenProgram].map(base58Decode);
+  if (keys.some((k) => k.length !== 32) || base58Decode(blockhash).length !== 32) throw new Error("alamat tidak valid");
+  const ix = Buffer.concat([Buffer.from([2]), writeU16(3), Buffer.from([1, 0, 0]), writeU16(1), Buffer.from([9])]); // CloseAccount(account, dest = owner, owner)
+  const message = Buffer.concat([Buffer.from([1, 0, 1]), writeU16(3), ...keys, base58Decode(blockhash), writeU16(1), ix]);
+  const sig = w.sign(message);
+  return { tx: Buffer.concat([writeU16(1), sig, message]).toString("base64"), sig: base58(sig) };
+}
+
+// ---------------------------------------------------------------- trading
+
+export interface MainnetOptions {
+  rpc: <T>(method: string, params: unknown[]) => Promise<T>;
+  wallet: MainnetWallet;
+  swapUrls?: string[];
+  fetchFn?: typeof fetch;
+  slippageBps?: number;
+  priorityLamports?: number;
+  /** How long a sell keeps being rebuilt and sent before it gives up for now. */
+  sellWindowMs?: number;
+  /** Pause between polls of a sent transaction, and between re-sends. */
+  pollMs?: number;
+  /** Last resort when the block height cannot be read: a transaction not seen after this long counts as not landed. */
+  landTimeoutMs?: number;
+  retryMs?: number;
+}
+
+/** What one landed transaction did to the wallet. */
+export interface Landed { sig: string; lamports: number; tokensRaw: bigint; decimals: number; route: string }
+export type BuyResult =
+  | ({ status: "ok" } & Landed)
+  /** Refused or failed on chain; `lamports` = what it cost (fee), 0 when nothing landed. */
+  | { status: "fail"; why: string; sig: string | null; lamports: number }
+  /** Sent, but whether it landed could not be told: treat as possibly bought. */
+  | { status: "unknown"; why: string; sig: string };
+export type SellResult =
+  | ({ status: "ok"; tries: number; closed: Landed | null } & Landed)
+  | { status: "empty" }
+  | { status: "fail"; why: string; tries: number; lamports: number };
+
+class NoRoute extends Error {}
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+interface TokenBal { mint: string; owner?: string; uiTokenAmount: { amount: string; decimals?: number } }
+interface TxMeta { err: unknown; fee: number; preBalances: number[]; postBalances: number[]; preTokenBalances?: TokenBal[]; postTokenBalances?: TokenBal[]; logMessages?: string[] }
+
+export class MainnetTrader {
+  private readonly o: Required<MainnetOptions>;
+  constructor(o: MainnetOptions) {
+    this.o = { swapUrls: ["https://lite-api.jup.ag/swap/v1", "https://api.jup.ag/swap/v1"], fetchFn: fetch, slippageBps: 1500, priorityLamports: 500_000, sellWindowMs: 120_000, pollMs: 1500, landTimeoutMs: 90_000, retryMs: 2000, ...o };
+  }
+  get address(): string { return this.o.wallet.address; }
+
+  async balanceSol(): Promise<number> {
+    const r = await this.o.rpc<{ value: number }>("getBalance", [this.address, { commitment: "confirmed" }]);
+    return r.value / 1e9;
+  }
+
+  /** The wallet's token accounts for a mint: address, program, raw amount. */
+  async tokenAccounts(mint: string): Promise<{ address: string; program: string; amount: bigint; decimals: number }[]> {
+    const r = await this.o.rpc<{ value: { pubkey: string; account: { owner: string; data: { parsed?: { info?: { tokenAmount?: { amount: string; decimals: number } } } } } }[] }>(
+      "getTokenAccountsByOwner", [this.address, { mint }, { encoding: "jsonParsed", commitment: "confirmed" }]);
+    return r.value.map((a) => ({ address: a.pubkey, program: a.account.owner, amount: BigInt(a.account.data.parsed?.info?.tokenAmount?.amount ?? "0"), decimals: a.account.data.parsed?.info?.tokenAmount?.decimals ?? 6 }));
+  }
+
+  /** Buys `sol` SOL worth of the token. Sent once: never re-built after it may have landed. */
+  async buy(mint: string, sol: number): Promise<BuyResult> {
+    const lamports = BigInt(Math.round(sol * 1e9));
+    let order: { tx: string; route: string; lastValid: number | null };
+    try { order = await this.buildWhenListed(WSOL_MINT, mint, lamports); } catch (e) { return { status: "fail", why: (e as Error).message, sig: null, lamports: 0 }; }
+    let signed: { tx: string; sig: string };
+    try { signed = signTx(order.tx, this.o.wallet); } catch (e) { return { status: "fail", why: (e as Error).message, sig: null, lamports: 0 }; }
+    const land = await this.sendAndWait(signed, order.lastValid);
+    if (land.state === "unknown") return { status: "unknown", why: land.why, sig: signed.sig };
+    if (land.state === "dropped") return { status: "fail", why: "transaksi tidak masuk blok", sig: signed.sig, lamports: 0 };
+    const got = await this.landed(signed.sig, mint, order.route);
+    if (!got) return { status: "unknown", why: "transaksi masuk tapi isinya belum terbaca", sig: signed.sig };
+    if (land.err !== null) return { status: "fail", why: simError({ err: land.err, logs: got.logs }), sig: signed.sig, lamports: got.l.lamports };
+    if (got.l.tokensRaw <= 0n) return { status: "fail", why: "token tidak diterima", sig: signed.sig, lamports: got.l.lamports };
+    return { status: "ok", ...got.l };
+  }
+
+  /** Sells every token of this mint in the wallet; rebuilds and re-sends at the price of the moment until `sellWindowMs`. Then closes the empty account. */
+  async sell(mint: string): Promise<SellResult> {
+    const start = Date.now();
+    let tries = 0, spent = 0, why = "tidak dicoba", maybe: { sig: string; route: string } | null = null;
+    for (;;) {
+      const accs = await this.tokenAccounts(mint).catch(() => null);
+      if (accs) {
+        const amount = accs.reduce((a, x) => a + x.amount, 0n);
+        if (amount === 0n) {
+          // a sell whose fate was unknown did land after all: read what it brought
+          const got = maybe ? await this.landed(maybe.sig, mint, maybe.route) : null;
+          if (got) { const closed = await this.closeEmpty(mint).catch(() => null); return { status: "ok", tries, closed, ...got.l, lamports: got.l.lamports - spent }; }
+          return { status: "empty" };
+        }
+        tries++;
+        try {
+          const order = await this.build(mint, WSOL_MINT, amount);
+          const signed = signTx(order.tx, this.o.wallet);
+          const land = await this.sendAndWait(signed, order.lastValid);
+          if (land.state === "landed") {
+            const got = await this.landed(signed.sig, mint, order.route);
+            if (land.err === null && got) {
+              const closed = await this.closeEmpty(mint).catch(() => null);
+              return { status: "ok", tries, closed, ...got.l, lamports: got.l.lamports - spent };
+            }
+            if (land.err === null) maybe = { sig: signed.sig, route: order.route }; // landed, content not read yet
+            else { spent += got ? -got.l.lamports : 5000; why = got ? simError({ err: land.err, logs: got.logs }) : "transaksi gagal"; }
+          } else {
+            why = land.state === "dropped" ? "transaksi tidak masuk blok" : land.why;
+            if (land.state === "unknown") maybe = { sig: signed.sig, route: order.route };
+          }
+          // the next round reads the wallet first, so a sell that did land is never sold twice
+        } catch (e) { why = (e as Error).message; }
+      } else why = "saldo token tidak terbaca";
+      if (Date.now() - start + this.o.retryMs > this.o.sellWindowMs) return { status: "fail", why, tries, lamports: -spent };
+      await sleep(tries < 4 ? this.o.retryMs / 4 : this.o.retryMs);
+    }
+  }
+
+  /** Closes the wallet's empty token accounts of this mint (gives the ~0.002 SOL rent back). */
+  async closeEmpty(mint: string): Promise<Landed | null> {
+    const empty = (await this.tokenAccounts(mint)).filter((a) => a.amount === 0n);
+    let total = 0, last: Landed | null = null;
+    for (const a of empty) {
+      const bh = await this.o.rpc<{ value: { blockhash: string; lastValidBlockHeight: number } }>("getLatestBlockhash", [{ commitment: "confirmed" }]);
+      const signed = closeAccountTx(this.o.wallet, a.address, a.program, bh.value.blockhash);
+      const land = await this.sendAndWait(signed, bh.value.lastValidBlockHeight);
+      if (land.state !== "landed" || land.err !== null) continue;
+      const got = await this.landed(signed.sig, mint, "tutup akun");
+      if (got) { total += got.l.lamports; last = { ...got.l, lamports: total }; }
+    }
+    return last;
+  }
+
+  /** What a landed transaction did to the wallet (SOL change incl. fee and rent, token change). */
+  private async landed(sig: string, mint: string, route: string): Promise<{ l: Landed; logs: string[] } | null> {
+    for (let i = 0; i < 8; i++) {
+      const t = await this.o.rpc<{ meta: TxMeta | null; transaction: { message: { accountKeys: (string | { pubkey: string })[] } } } | null>(
+        "getTransaction", [sig, { encoding: "jsonParsed", maxSupportedTransactionVersion: 1, commitment: "confirmed" }]).catch(() => null);
+      if (t?.meta) {
+        const keys = t.transaction.message.accountKeys.map((k) => (typeof k === "string" ? k : k.pubkey)), i0 = keys.indexOf(this.address);
+        const tok = (l?: TokenBal[]) => (l ?? []).filter((x) => x.owner === this.address && x.mint === mint).reduce((a, x) => a + BigInt(x.uiTokenAmount.amount), 0n);
+        const dec = [...(t.meta.postTokenBalances ?? []), ...(t.meta.preTokenBalances ?? [])].find((x) => x.mint === mint)?.uiTokenAmount.decimals ?? 6;
+        const lam = i0 >= 0 ? t.meta.postBalances[i0]! - t.meta.preBalances[i0]! : -t.meta.fee;
+        // SOL that stayed wrapped counts as SOL
+        const wsol = Number(tok2(t.meta.postTokenBalances, this.address) - tok2(t.meta.preTokenBalances, this.address));
+        return { l: { sig, lamports: lam + wsol, tokensRaw: tok(t.meta.postTokenBalances) - tok(t.meta.preTokenBalances), decimals: dec, route }, logs: t.meta.logMessages ?? [] };
+      }
+      await sleep(this.o.pollMs);
+    }
+    return null;
+  }
+
+  /**
+   * Sends and re-sends one signed transaction until it shows up confirmed, or its blockhash has expired (then it can no
+   * longer land: "dropped"). "unknown" only when neither could be told.
+   */
+  private async sendAndWait(s: { tx: string; sig: string }, lastValid: number | null): Promise<{ state: "landed"; err: unknown } | { state: "dropped" } | { state: "unknown"; why: string }> {
+    const send = () => this.o.rpc<string>("sendTransaction", [s.tx, { encoding: "base64", skipPreflight: true, maxRetries: 0 }]).catch(() => null);
+    const t0 = Date.now();
+    await send();
+    for (let i = 1; ; i++) {
+      await sleep(this.o.pollMs);
+      const st = await this.o.rpc<{ value: ({ err: unknown; confirmationStatus?: string } | null)[] }>("getSignatureStatuses", [[s.sig], { searchTransactionHistory: false }]).catch(() => null);
+      const v = st?.value[0];
+      if (v && (v.confirmationStatus === "confirmed" || v.confirmationStatus === "finalized")) return { state: "landed", err: v.err ?? null };
+      if (v) continue; // processed: wait for confirmation, no re-send needed
+      const h = lastValid === null ? null : await this.o.rpc<number>("getBlockHeight", [{ commitment: "confirmed" }]).catch(() => null);
+      if (h !== null && lastValid !== null && h > lastValid) {
+        // expired: one more look with history, a late confirmation must not be missed
+        const fin = await this.o.rpc<{ value: ({ err: unknown; confirmationStatus?: string } | null)[] }>("getSignatureStatuses", [[s.sig], { searchTransactionHistory: true }]).catch(() => null);
+        const f = fin?.value[0];
+        if (f) return { state: "landed", err: f.err ?? null };
+        return fin ? { state: "dropped" } : { state: "unknown", why: "status transaksi tidak terbaca" };
+      }
+      if (Date.now() - t0 > this.o.landTimeoutMs) return { state: "unknown", why: "status transaksi tidak jelas setelah batas waktu" };
+      if (i % 2 === 0) await send();
+    }
+  }
+
+  private async buildWhenListed(input: string, output: string, amount: bigint) {
+    for (let i = 1; ; i++) {
+      try { return await this.build(input, output, amount); } catch (e) {
+        if (!(e instanceof NoRoute) || i >= 6) throw e;
+        await sleep(this.o.retryMs / 2.5);
+      }
+    }
+  }
+
+  private async build(input: string, output: string, amount: bigint): Promise<{ tx: string; route: string; lastValid: number | null }> {
+    const q = await this.api<{ outAmount?: string; routePlan?: { swapInfo?: { label?: string } }[] }>(
+      `/quote?inputMint=${input}&outputMint=${output}&amount=${amount}&slippageBps=${this.o.slippageBps}&restrictIntermediateTokens=true`);
+    const s = await this.api<{ swapTransaction?: string; lastValidBlockHeight?: number }>("/swap", {
+      quoteResponse: q, userPublicKey: this.address, wrapAndUnwrapSol: true, dynamicComputeUnitLimit: true, prioritizationFeeLamports: this.o.priorityLamports,
+    });
+    if (!s.swapTransaction) throw new Error("order kosong dari Jupiter");
+    return { tx: s.swapTransaction, route: (q.routePlan ?? []).map((r) => r.swapInfo?.label ?? "?").join(" > ").replace(/,/g, " "), lastValid: s.lastValidBlockHeight ?? null };
+  }
+
+  private async api<T>(path: string, body?: unknown): Promise<T> {
+    let why = "";
+    for (let i = 0; i < 6; i++) {
+      const base = this.o.swapUrls[i % this.o.swapUrls.length]!;
+      let res: Response;
+      try {
+        res = await this.o.fetchFn(base + path, { ...(body ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(5000) });
+      } catch (e) { why = `Jupiter tidak terhubung (${(e as Error).message})`; continue; }
+      if (res.status === 429 || res.status >= 500) { why = `Jupiter HTTP ${res.status}`; await res.body?.cancel(); await sleep(this.o.retryMs); continue; }
+      const j = (await res.json().catch(() => ({}))) as T & { errorCode?: string; error?: string };
+      if (res.ok) return j;
+      const code = `${j.errorCode ?? ""} ${typeof j.error === "string" ? j.error : ""}`.trim();
+      if (/NOT_TRADABLE|NO_ROUTES|COULD_NOT_FIND_ANY_ROUTE|no routes? found/i.test(code)) throw new NoRoute("tidak ada rute untuk token ini");
+      throw new Error(`Jupiter HTTP ${res.status} ${code}`.trim());
+    }
+    throw new Error(why);
+  }
+}
+const tok2 = (l: TokenBal[] | undefined, owner: string) => (l ?? []).filter((x) => x.owner === owner && x.mint === WSOL_MINT).reduce((a, x) => a + BigInt(x.uiTokenAmount.amount), 0n);
+
+// ---------------------------------------------------------------- risk limits and book
+
+export interface MainnetPosition {
+  key: string; label: string; mint: string; name: string;
+  /** buying: sent, result not known yet · open: tokens in the wallet · selling: sell running */
+  state: "buying" | "open" | "selling";
+  at: number; buySig: string | null; usd: number;
+  /** SOL change of the wallet so far for this position (buy, failed sells), lamports */
+  lamports: number;
+  /** SOL price at the buy */
+  sp: number;
+}
+export interface MainnetBookData { day: string; pnlUsd: number; trades: number; positions: MainnetPosition[] }
+
+/** Calendar day in the given offset (WIB = +7). */
+export const dayKey = (ms: number, offsetH = 7) => new Date(ms + offsetH * 3_600_000).toISOString().slice(0, 10);
+
+/**
+ * Risk limits. `enabled` lives in memory only, so every start is OFF until the user switches it on.
+ * The day's result and the open positions are on disk, so a restart neither forgets a position nor resets the loss limit.
+ */
+export class MainnetBook {
+  enabled = false;
+  data: MainnetBookData;
+  constructor(readonly file: string, readonly limits: { usd: number; dailyLossUsd: number; maxOpen: number; reserveSol: number }, private readonly now = () => Date.now()) {
+    let d: MainnetBookData | null = null;
+    if (existsSync(file)) { try { d = JSON.parse(readFileSync(file, "utf8")) as MainnetBookData; } catch { throw new Error(`${file} rusak: periksa dulu, posisi uang asli bisa tercatat di sana`); } }
+    this.data = d ?? { day: dayKey(this.now()), pnlUsd: 0, trades: 0, positions: [] };
+    this.roll();
+  }
+  private roll() { const k = dayKey(this.now()); if (this.data.day !== k) { this.data.day = k; this.data.pnlUsd = 0; this.data.trades = 0; } }
+  save() {
+    const tmp = this.file + ".tmp", fd = openSync(tmp, "w");
+    try { writeSync(fd, JSON.stringify(this.data, null, 1)); fsyncSync(fd); } finally { closeSync(fd); }
+    renameSync(tmp, this.file);
+  }
+  /** Loss of the day reached? */
+  get limitHit(): boolean { this.roll(); return this.data.pnlUsd <= -this.limits.dailyLossUsd; }
+  /** Why a new buy is not allowed now, or null. */
+  refuse(balanceSol: number | null, needSol: number): string | null {
+    this.roll();
+    if (!this.enabled) return "mainnet mati (/mainnetlanjut untuk menyalakan)";
+    if (this.limitHit) return `batas rugi harian $${this.limits.dailyLossUsd} sudah tercapai (hari ini ${this.data.pnlUsd.toFixed(2)})`;
+    if (this.data.positions.length >= this.limits.maxOpen) return `sudah ada ${this.data.positions.length} posisi uang asli terbuka (maksimal ${this.limits.maxOpen})`;
+    if (balanceSol === null) return "saldo dompet tidak terbaca";
+    if (balanceSol < needSol + this.limits.reserveSol) return `saldo dompet ${balanceSol.toFixed(4)} SOL kurang (perlu ${(needSol + this.limits.reserveSol).toFixed(4)} SOL termasuk cadangan biaya)`;
+    return null;
+  }
+  open(p: MainnetPosition) { this.data.positions.push(p); this.save(); }
+  update(key: string, f: (p: MainnetPosition) => void) { const p = this.data.positions.find((x) => x.key === key); if (p) { f(p); this.save(); } }
+  /** Closes a position with its final USD result; true when this close reached the day's loss limit. */
+  close(key: string, pnlUsd: number | null): boolean {
+    this.roll();
+    const before = this.limitHit;
+    this.data.positions = this.data.positions.filter((x) => x.key !== key);
+    if (pnlUsd !== null) { this.data.pnlUsd += pnlUsd; this.data.trades++; }
+    this.save();
+    return !before && this.limitHit;
+  }
+  get(key: string) { return this.data.positions.find((x) => x.key === key); }
+}
