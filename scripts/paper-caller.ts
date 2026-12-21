@@ -44,6 +44,13 @@ const EXIT_AT = Number(process.env.PAPER_EXIT_AT_SEC ?? 0);
 const HOLDER_MIN = Number(process.env.PAPER_HOLDER_MIN ?? 25);
 const HOLDER_EXTRA = Number(process.env.PAPER_HOLDER_EXTRA_SEC ?? 120);
 /** Bigger crowd, longer hold: [min holders (inclusive), extra seconds], checked from the top. The last tier is "more than HOLDER_MIN". */
+/**
+ * Labels whose paper positions are held until the caller sells (no planned sell, no holder extension), but at most
+ * PAPER_HOLD_MAX_MIN minutes. gr3gg since 2026-12-21: he holds long, and our 4-minute plan sold 11 of his 12 trades
+ * before he did, so we never learned how he does when followed to the end.
+ */
+const HOLD_LABELS = new Set((process.env.PAPER_HOLD_LABELS ?? "gr3gg").split(",").map((x) => x.trim()).filter(Boolean));
+const HOLD_MAX_MIN = Number(process.env.PAPER_HOLD_MAX_MIN ?? 60);
 const HOLDER_TIERS: [number, number][] = [[300, 300], [200, 240], [100, 180], [HOLDER_MIN + 1, HOLDER_EXTRA]];
 const holderExtra = (h: number) => HOLDER_TIERS.find(([min]) => h >= min) ?? null;
 /**
@@ -1476,7 +1483,8 @@ async function live(minutes: number) {
   const planned = async (T: Target, mint: string, s: Live) => {
     const cicilOpen = () => !!s.cicil && !s.cicil.done;
     if (s.closed && !cicilOpen()) return;
-    if (HOLDER_EXTRA > 0 && !s.extended) {
+    const holdMode = HOLD_LABELS.has(T.label);
+    if (HOLDER_EXTRA > 0 && !s.extended && !holdMode) {
       const h = await holderCount(mint);
       const tier = h !== null ? holderExtra(h) : null;
       if (h !== null && tier && (!s.closed || cicilOpen())) {
@@ -1492,7 +1500,7 @@ async function live(minutes: number) {
         return;
       }
     }
-    sellAll(T, mint, s.extWhy ?? "rencana");
+    sellAll(T, mint, s.extWhy ?? (holdMode ? `batas tahan ${HOLD_MAX_MIN} mnt (caller belum jual)` : "rencana"));
   };
 
   /** First buy of a token by target T: filter, announce, schedule the paper buy and the planned sell. */
@@ -1505,7 +1513,9 @@ async function live(minutes: number) {
       : lateS > MAX_LATE ? `terbaca terlambat (${fmtDur(lateS)} setelah dia beli, maksimal ${MAX_LATE}s)` : null;
     T.state.set(t.mint, st);
     const pl = plan(T.history);
-    const msg = pl.status === "trade"
+    const msg = pl.status === "trade" && HOLD_LABELS.has(T.label)
+      ? `beli paper +${DELAY}s, tahan sampai caller jual (paling lama ${HOLD_MAX_MIN} mnt)`
+      : pl.status === "trade"
       ? `beli paper +${DELAY}s, jual paper +${Math.round(pl.sellOffset)}s ${EXIT_AT > 0 ? "atau segera saat caller jual" : `(prediksi caller keluar ${fmtDur(pl.predicted)})`}`
       : pl.status === "skip" ? `SKIP: prediksi keluar ${fmtDur(pl.predicted)} → jual +${Math.round(pl.sellOffset)}s tidak sempat` : `belajar (${T.history.length}/${MIN_HISTORY})`;
     const tm = t.mint, at = hhmmss(t.t);
@@ -1580,7 +1590,8 @@ async function live(minutes: number) {
         s.real = realEntry(T, mint, p.price, sp).then((r) => { s.realRes = r; persist(); return r; });
         s.cicil = { total: s.paper.tokens, left: s.paper.tokens, solIn, out: 0, sells: 0, pending: 0, done: false, logged: false, seen: new Set(), steps: [], snap: { left: s.paper.tokens, out: 0, sells: 0, steps: [], seen: [] }, todo: [] };
         s.ourEntry = Math.floor(Date.now() / 1000); s.peakSinceEntry = s.pos; s.entryMs = Date.now();
-        const sellIn = Math.max(0, (s.firstBuy + pl.sellOffset) * 1000 - Date.now());
+        const holdMode = HOLD_LABELS.has(T.label);
+        const sellIn = holdMode ? HOLD_MAX_MIN * 60_000 : Math.max(0, (s.firstBuy + pl.sellOffset) * 1000 - Date.now());
         s.sellAt = Date.now() + sellIn;
         log(T, mint, "BUY", `+${DELAY}s`, p.price, solIn, USD, "");
         persist();
@@ -1610,8 +1621,8 @@ async function live(minutes: number) {
             `👥 ${h0 !== null ? `<b>${h0}</b> holder` : "holder ?"}${h0 !== null && HOLDER_EXTRA > 0 && holderExtra(h0) ? ` → kalau tetap begini, jual ditunda +${Math.round(holderExtra(h0)![1] / 60)} mnt` : ""}`,
             `🔎 Saringan: ${fv ? `<b>${fv.verdict}</b>${fv.why ? ` · ${esc(fv.why)}` : ""}` : "masih dicek"}`,
             `🕐 Masuk <b>${clock(s.entryMs)}</b> ${TZ_LBL}`,
-            `⏰ Jual otomatis jam <b>${clock(s.sellAt)}</b> (${Math.round(sellIn / 1000)} dtk lagi) atau saat caller jual`,
-            ...(HOLDER_EXTRA > 0 ? [`<i>Perpanjangan: ${esc(holderTierTxt.replace(/ jika holder /g, " "))}</i>`] : []),
+            holdMode ? `⏰ <b>Tahan sampai caller jual</b> (paling lama ${HOLD_MAX_MIN} mnt, jam ${clock(s.sellAt)})` : `⏰ Jual otomatis jam <b>${clock(s.sellAt)}</b> (${Math.round(sellIn / 1000)} dtk lagi) atau saat caller jual`,
+            ...(HOLDER_EXTRA > 0 && !holdMode ? [`<i>Perpanjangan: ${esc(holderTierTxt.replace(/ jika holder /g, " "))}</i>`] : []),
           ].join("\n"));
         s.sellTimer = setTimeout(() => void planned(T, mint, s), Math.max(0, (s.sellAt ?? 0) - Date.now()));
         if (s.pos <= s.peakSinceEntry * 0.1 && s.peakSinceEntry > 0) sellAll(T, mint, "caller sudah keluar");
