@@ -123,7 +123,16 @@ export interface MainnetOptions {
 }
 
 /** What one landed transaction did to the wallet. */
-export interface Landed { sig: string; lamports: number; tokensRaw: bigint; decimals: number; route: string }
+export interface Landed {
+  sig: string; lamports: number; tokensRaw: bigint; decimals: number; route: string;
+  /** Part of `lamports` that did not go into the swap: network fee and the rent of accounts the tx created. */
+  costLamports: number;
+}
+/** SOL per token actually paid (or received) in the swap of a landed tx, fee and account rent left out; null if not readable. */
+export function landedSwapPrice(l: Pick<Landed, "lamports" | "tokensRaw" | "decimals" | "costLamports">): number | null {
+  const tok = Math.abs(Number(l.tokensRaw)) / 10 ** l.decimals, sol = (Math.abs(l.lamports) + (l.lamports < 0 ? -l.costLamports : l.costLamports)) / 1e9;
+  return tok > 0 && sol > 0 ? sol / tok : null;
+}
 export type BuyResult =
   | ({ status: "ok" } & Landed)
   /** Refused or failed on chain; `lamports` = what it cost (fee), 0 when nothing landed. */
@@ -177,17 +186,32 @@ export class MainnetTrader {
   }
 
   /** Sells every token of this mint in the wallet; rebuilds and re-sends at the price of the moment until `sellWindowMs`. Then closes the empty account. */
-  async sell(mint: string): Promise<SellResult> {
+  sell(mint: string): Promise<SellResult> { return this.sellDownTo(mint, () => 0n); }
+
+  /**
+   * Sells `fraction` (0..1) of the tokens of this mint now in the wallet and keeps the rest (no account close).
+   * Retried like `sell`; the amount to keep is fixed at the start, so a sell that landed unseen is never sold again.
+   */
+  sellPart(mint: string, fraction: number): Promise<SellResult> {
+    const f = BigInt(Math.round(Math.min(1, Math.max(0, fraction)) * 1_000_000));
+    return this.sellDownTo(mint, (have) => have - (have * f) / 1_000_000n);
+  }
+
+  /** Sells down to `keepOf(balance at the start)` tokens; closes the account when nothing is kept. */
+  private async sellDownTo(mint: string, keepOf: (have: bigint) => bigint): Promise<SellResult> {
     const start = Date.now();
+    let keep: bigint | null = null;
     let tries = 0, spent = 0, why = "tidak dicoba", maybe: { sig: string; route: string } | null = null;
     for (;;) {
       const accs = await this.tokenAccounts(mint).catch(() => null);
       if (accs) {
-        const amount = accs.reduce((a, x) => a + x.amount, 0n);
-        if (amount === 0n) {
+        const have = accs.reduce((a, x) => a + x.amount, 0n);
+        keep ??= keepOf(have);
+        const amount = have - keep, closing = keep === 0n;
+        if (amount <= 0n) {
           // a sell whose fate was unknown did land after all: read what it brought
           const got = maybe ? await this.landed(maybe.sig, mint, maybe.route) : null;
-          if (got) { const closed = await this.closeEmpty(mint).catch(() => null); return { status: "ok", tries, closed, ...got.l, lamports: got.l.lamports - spent }; }
+          if (got) { const closed = closing ? await this.closeEmpty(mint).catch(() => null) : null; return { status: "ok", tries, closed, ...got.l, lamports: got.l.lamports - spent }; }
           return { status: "empty" };
         }
         tries++;
@@ -198,7 +222,7 @@ export class MainnetTrader {
           if (land.state === "landed") {
             const got = await this.landed(signed.sig, mint, order.route);
             if (land.err === null && got) {
-              const closed = await this.closeEmpty(mint).catch(() => null);
+              const closed = closing ? await this.closeEmpty(mint).catch(() => null) : null;
               return { status: "ok", tries, closed, ...got.l, lamports: got.l.lamports - spent };
             }
             if (land.err === null) maybe = { sig: signed.sig, route: order.route }; // landed, content not read yet
@@ -240,9 +264,11 @@ export class MainnetTrader {
         const tok = (l?: TokenBal[]) => (l ?? []).filter((x) => x.owner === this.address && x.mint === mint).reduce((a, x) => a + BigInt(x.uiTokenAmount.amount), 0n);
         const dec = [...(t.meta.postTokenBalances ?? []), ...(t.meta.preTokenBalances ?? [])].find((x) => x.mint === mint)?.uiTokenAmount.decimals ?? 6;
         const lam = i0 >= 0 ? t.meta.postBalances[i0]! - t.meta.preBalances[i0]! : -t.meta.fee;
+        // accounts this tx opened (rent-sized, at most 0.003 SOL each): paid by the wallet, not part of the price
+        const rent = t.meta.postBalances.reduce((a, post, i) => (i !== i0 && t.meta!.preBalances[i] === 0 && post > 0 && post <= 3_000_000 ? a + post : a), 0);
         // SOL that stayed wrapped counts as SOL
         const wsol = Number(tok2(t.meta.postTokenBalances, this.address) - tok2(t.meta.preTokenBalances, this.address));
-        return { l: { sig, lamports: lam + wsol, tokensRaw: tok(t.meta.postTokenBalances) - tok(t.meta.preTokenBalances), decimals: dec, route }, logs: t.meta.logMessages ?? [] };
+        return { l: { sig, lamports: lam + wsol, tokensRaw: tok(t.meta.postTokenBalances) - tok(t.meta.preTokenBalances), decimals: dec, route, costLamports: t.meta.fee + rent }, logs: t.meta.logMessages ?? [] };
       }
       await sleep(this.o.pollMs);
     }
@@ -326,8 +352,32 @@ export interface MainnetPosition {
   lamports: number;
   /** SOL price at the buy */
   sp: number;
+  /** /perpanjang: the planned sell waits until this time (ms) */
+  extUntil?: number;
+  /** Cicil: share of the tokens still to keep after the caller's partial sells not followed yet (1 = nothing owed). */
+  keep?: number;
+  /** Cicil: the caller sells already counted (his tx signatures), so a restart or a second path never counts one twice. */
+  cicilKeys?: string[];
+  /** Cicil: partial sells that landed. */
+  parts?: number;
+  /** Price paid in the buy swap (SOL per token) and the market cap then (USD), for display. */
+  entryPx?: number; entryMc?: number;
 }
-export interface MainnetBookData { day: string; pnlUsd: number; trades: number; positions: MainnetPosition[] }
+/** Longest time a real position may be held with /perpanjang, counted from its buy. */
+export const MAX_EXT_HOLD_MS = 120 * 60_000;
+/** New planned sell time: `minutes` after the current one (or after now when that has passed), within MAX_EXT_HOLD_MS of the buy. */
+export function extendUntil(p: Pick<MainnetPosition, "at" | "extUntil">, plannedAt: number | null, minutes: number, now: number): { until: number; capped: boolean } {
+  const want = Math.max(now, plannedAt ?? 0, p.extUntil ?? 0) + minutes * 60_000, cap = p.at + MAX_EXT_HOLD_MS;
+  return { until: Math.min(want, cap), capped: want > cap };
+}
+/** Minutes typed after /perpanjang: "5", "(5)", "5 menit", "2,5"; null when it is not 0.1 to 60. */
+export function parseMinutes(s: string): number | null {
+  const m = s.trim().match(/^\(?\s*(\d{1,3}(?:[.,]\d+)?)\s*(?:m|mnt|menit)?\s*\)?$/i), n = m ? Number(m[1]!.replace(",", ".")) : NaN;
+  return n >= 0.1 && n <= 60 ? n : null;
+}
+/** Profit goal of the real-money trades. Only reset on the user's request (`resetGoal`), never by a restart or new code. */
+export interface MainnetGoal { goalUsd: number; since: string; pnlUsd: number; trades: number; wins: number; reached: string | null }
+export interface MainnetBookData { day: string; pnlUsd: number; trades: number; positions: MainnetPosition[]; goal?: MainnetGoal; goalsDone?: MainnetGoal[] }
 
 /** Calendar day in the given offset (WIB = +7). */
 export const dayKey = (ms: number, offsetH = 7) => new Date(ms + offsetH * 3_600_000).toISOString().slice(0, 10);
@@ -339,12 +389,19 @@ export const dayKey = (ms: number, offsetH = 7) => new Date(ms + offsetH * 3_600
 export class MainnetBook {
   enabled = false;
   data: MainnetBookData;
-  constructor(readonly file: string, readonly limits: { usd: number; dailyLossUsd: number; maxOpen: number; reserveSol: number }, private readonly now = () => Date.now()) {
+  /** True right after the close that first reached the goal. */
+  goalReachedNow = false;
+  constructor(readonly file: string, readonly limits: { usd: number; dailyLossUsd: number; maxOpen: number; reserveSol: number; goalUsd?: number }, private readonly now = () => Date.now()) {
     let d: MainnetBookData | null = null;
     if (existsSync(file)) { try { d = JSON.parse(readFileSync(file, "utf8")) as MainnetBookData; } catch { throw new Error(`${file} rusak: periksa dulu, posisi uang asli bisa tercatat di sana`); } }
     this.data = d ?? { day: dayKey(this.now()), pnlUsd: 0, trades: 0, positions: [] };
     this.roll();
+    if (!this.data.goal) { this.data.goal = this.newGoal(); this.save(); }
   }
+  private newGoal(): MainnetGoal { return { goalUsd: this.limits.goalUsd ?? 50, since: new Date(this.now()).toISOString(), pnlUsd: 0, trades: 0, wins: 0, reached: null }; }
+  get goal(): MainnetGoal { return (this.data.goal ??= this.newGoal()); }
+  /** Keeps the old goal in goalsDone and starts a new one from $0 (only on the user's request). */
+  resetGoal(): MainnetGoal { const old = this.goal; (this.data.goalsDone ??= []).push(old); this.data.goal = this.newGoal(); this.save(); return old; }
   private roll() { const k = dayKey(this.now()); if (this.data.day !== k) { this.data.day = k; this.data.pnlUsd = 0; this.data.trades = 0; } }
   save() {
     const tmp = this.file + ".tmp", fd = openSync(tmp, "w");
@@ -370,7 +427,13 @@ export class MainnetBook {
     this.roll();
     const before = this.limitHit;
     this.data.positions = this.data.positions.filter((x) => x.key !== key);
-    if (pnlUsd !== null) { this.data.pnlUsd += pnlUsd; this.data.trades++; }
+    this.goalReachedNow = false;
+    if (pnlUsd !== null) {
+      this.data.pnlUsd += pnlUsd; this.data.trades++;
+      const g = this.goal;
+      g.pnlUsd += pnlUsd; g.trades++; if (pnlUsd > 0) g.wins++;
+      if (!g.reached && g.pnlUsd >= g.goalUsd) { g.reached = new Date(this.now()).toISOString(); this.goalReachedNow = true; }
+    }
     this.save();
     return !before && this.limitHit;
   }

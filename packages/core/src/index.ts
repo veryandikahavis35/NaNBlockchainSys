@@ -24,5 +24,6 @@ export * from "./dry-run.ts";
 export * from "./swap-price.ts";
 export * from "./paper-filter.ts";
 export * from "./log-stream.ts";
+export * from "./account-watch.ts";
 export * from "./program-logs.ts";
 export * from "./mainnet.ts";

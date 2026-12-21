@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { MainnetBook, MainnetTrader, base58, base58Decode, closeAccountTx, dayKey, loadWallet, parseTx, signTx, walletFromSeed, type MainnetWallet } from "../src/index.ts";
+import { MainnetBook, MainnetTrader, landedSwapPrice, base58, base58Decode, closeAccountTx, dayKey, extendUntil, parseMinutes, loadWallet, parseTx, signTx, walletFromSeed, type MainnetWallet } from "../src/index.ts";
 
 // RFC 8032 test vector 1
 const SEED = Buffer.from("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", "hex");
@@ -89,6 +89,25 @@ describe("MainnetBook", () => {
     expect(b.refuse(1, 0.03)).toBeNull();
     expect(b.data.pnlUsd).toBe(0);
   });
+  it("keeps the $50 goal across restarts and days, reports reaching it once, resets only on request", () => {
+    const f = join(tmp(), "m.json"); let now = Date.parse("2026-12-18T03:00:00Z");
+    const a = new MainnetBook(f, { ...limits, goalUsd: 50 }, () => now);
+    expect(a.goal).toMatchObject({ goalUsd: 50, pnlUsd: 0, trades: 0, reached: null });
+    a.open(pos("k1")); a.close("k1", 30); a.close("x", null);
+    now += 3 * 24 * 3_600_000;
+    const b = new MainnetBook(f, { ...limits, goalUsd: 50 }, () => now);
+    expect(b.data.pnlUsd).toBe(0); // the day starts over, the goal does not
+    expect(b.goal).toMatchObject({ pnlUsd: 30, trades: 1, wins: 1 });
+    b.open(pos("k2")); b.close("k2", -5); expect(b.goalReachedNow).toBe(false);
+    b.open(pos("k3")); b.close("k3", 26); expect(b.goalReachedNow).toBe(true);
+    b.open(pos("k4")); b.close("k4", 1); expect(b.goalReachedNow).toBe(false);
+    expect(b.goal.reached).not.toBeNull();
+    const old = b.resetGoal();
+    expect(old.pnlUsd).toBe(52);
+    const c = new MainnetBook(f, limits, () => now);
+    expect(c.goal).toMatchObject({ pnlUsd: 0, trades: 0, reached: null });
+    expect(c.data.goalsDone?.[0]?.pnlUsd).toBe(52);
+  });
   it("needs the trade plus a fee reserve in the wallet", () => {
     const b = new MainnetBook(join(tmp(), "m.json"), limits); b.enabled = true;
     expect(b.refuse(0.04, 0.03)).toMatch(/kurang/);
@@ -105,6 +124,7 @@ describe("MainnetBook", () => {
 const MINT = base58(Buffer.alloc(32, 11)), ACC = base58(Buffer.alloc(32, 12)), TOKEN_PROG = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", WS = "So11111111111111111111111111111111111111112";
 interface Chain { tokens: bigint; lamports: number; height: number; sent: Map<string, number>; txs: Map<string, { err: unknown; pre: number; post: number; preT: bigint; postT: bigint }>; plan: ("land" | "fail" | "drop" | "lost")[] }
 function fakeChain(w: MainnetWallet, c: Chain) {
+  const orders = new Map<number, bigint>(); // order id -> tokens it sells
   const rpc = async <T,>(m: string, p: unknown[]): Promise<T> => {
     const r = (x: unknown) => x as T;
     if (m === "getBalance") return r({ value: c.lamports });
@@ -119,7 +139,7 @@ function fakeChain(w: MainnetWallet, c: Chain) {
         if (what === "land" || what === "lost") {
           if (isClose) c.lamports += 2_039_280 - 5000;
           else if (c.tokens === 0n) { c.lamports -= 30_000_000 + 505_000 + 2_039_280; c.tokens = 1_000_000_000n; }
-          else { c.lamports += 33_000_000 - 505_000; c.tokens = 0n; }
+          else { const amt = orders.get(b.readUInt32LE(b.length - 40)) ?? c.tokens; c.lamports += Math.round((33_000_000 * Number(amt)) / 1e9) - 505_000; c.tokens -= amt; }
           if (what === "land") c.txs.set(sig, { err: null, pre, post: c.lamports, preT, postT: c.tokens });
           else c.txs.set("hidden" + sig, { err: null, pre, post: c.lamports, preT, postT: c.tokens }); // landed, but its status cannot be read
         } else if (what === "fail") { c.lamports -= 505_000; c.txs.set(sig, { err: { InstructionError: [0, { Custom: 6001 }] }, pre, post: c.lamports, preT, postT: c.tokens }); }
@@ -135,10 +155,12 @@ function fakeChain(w: MainnetWallet, c: Chain) {
     }
     throw new Error("rpc " + m);
   };
+  let quoted = 0n; // token amount of the last sell quote
   const fetchFn = (async (url: string) => {
     const body = (o: unknown) => new Response(JSON.stringify(o), { status: 200 });
-    if (url.includes("/quote")) return body({ outAmount: "1", routePlan: [{ swapInfo: { label: "Pump.fun" } }] });
-    const tx = Buffer.from(fakeTx([w.address], 1), "base64"); tx.writeUInt32LE(Math.floor(Math.random() * 2 ** 32), tx.length - 40); // fresh message per order
+    if (url.includes("/quote")) { if (!url.includes(`inputMint=${WS}`)) quoted = BigInt(/amount=(\d+)/.exec(url)![1]!); return body({ outAmount: "1", routePlan: [{ swapInfo: { label: "Pump.fun" } }] }); }
+    const tx = Buffer.from(fakeTx([w.address], 1), "base64"), id = Math.floor(Math.random() * 2 ** 32); tx.writeUInt32LE(id, tx.length - 40); // fresh message per order
+    orders.set(id, quoted);
     return body({ swapTransaction: tx.toString("base64"), lastValidBlockHeight: c.height + 150 });
   }) as typeof fetch;
   return new MainnetTrader({ rpc, wallet: w, fetchFn, pollMs: 1, retryMs: 4, sellWindowMs: 200, landTimeoutMs: 50 });
@@ -180,7 +202,38 @@ describe("MainnetTrader", () => {
     expect(s.status).toBe("ok");
     expect([...c.sent.keys()].length).toBe(3); // buy, the one sell, the close
   });
+  it("sells a share and keeps the rest, without closing the account", async () => {
+    const c = chain(), t = fakeChain(w, c);
+    await t.buy(MINT, 0.03);
+    const s = await t.sellPart(MINT, 0.25);
+    expect(s).toMatchObject({ status: "ok", tokensRaw: -250_000_000n, lamports: 8_250_000 - 505_000, closed: null });
+    expect(c.tokens).toBe(750_000_000n);
+    const r = await t.sellPart(MINT, 0.5); // half of what is left
+    expect(r).toMatchObject({ status: "ok", tokensRaw: -375_000_000n });
+    const all = await t.sell(MINT);
+    expect(all).toMatchObject({ status: "ok", tokensRaw: -375_000_000n });
+    expect(all.status === "ok" && all.closed).toBeTruthy();
+    expect(c.tokens).toBe(0n);
+  });
+  it("a share that landed unseen is not sold again", async () => {
+    const c = chain(), t = fakeChain(w, c);
+    await t.buy(MINT, 0.03);
+    c.plan.push("lost");
+    const s = await t.sellPart(MINT, 0.4);
+    expect(s.status).toBe("ok");
+    expect(c.tokens).toBe(600_000_000n);
+    expect([...c.sent.keys()].length).toBe(2); // buy and the one partial sell, no close
+  });
+  it("a share after a failure is retried at the same amount", async () => {
+    const c = chain(), t = fakeChain(w, c);
+    await t.buy(MINT, 0.03);
+    c.plan.push("fail");
+    const s = await t.sellPart(MINT, 0.1);
+    expect(s).toMatchObject({ status: "ok", tries: 2, tokensRaw: -100_000_000n });
+    expect(c.tokens).toBe(900_000_000n);
+  });
   it("an empty wallet has nothing to sell", async () => {
+    expect((await fakeChain(w, chain()).sellPart(MINT, 0.5)).status).toBe("empty");
     expect((await fakeChain(w, chain()).sell(MINT)).status).toBe("empty");
   });
   it("gives up selling after the window and reports why", async () => {
@@ -190,5 +243,30 @@ describe("MainnetTrader", () => {
     const s = await t.sell(MINT);
     expect(s.status).toBe("fail");
     expect(c.tokens).toBe(1_000_000_000n);
+  });
+});
+
+describe("landedSwapPrice", () => {
+  it("leaves the fee and the new account's rent out of the entry price", () => {
+    // paid 0.0325 SOL in all: 0.03 swap + 0.0005 fee + 0.00203928 rent, for 1000 tokens (6 decimals)
+    const buy = { lamports: -(30_000_000 + 505_000 + 2_039_280), tokensRaw: 1_000_000_000n, decimals: 6, costLamports: 505_000 + 2_039_280 };
+    expect(landedSwapPrice(buy)).toBeCloseTo(0.03 / 1000, 12);
+    // a sell: got 0.033 SOL minus the 0.0005 fee
+    expect(landedSwapPrice({ lamports: 33_000_000 - 505_000, tokensRaw: -1_000_000_000n, decimals: 6, costLamports: 505_000 })).toBeCloseTo(0.033 / 1000, 12);
+    expect(landedSwapPrice({ lamports: -5000, tokensRaw: 0n, decimals: 6, costLamports: 5000 })).toBeNull();
+  });
+});
+
+describe("/perpanjang", () => {
+  it("adds to the planned sell, stacks, and stops 2 hours after the buy", () => {
+    const M = 60_000, at = 1_000 * M;
+    expect(extendUntil({ at }, at + 4 * M, 5, at + M)).toEqual({ until: at + 9 * M, capped: false });
+    expect(extendUntil({ at, extUntil: at + 9 * M }, null, 5, at + 6 * M).until).toBe(at + 14 * M);
+    expect(extendUntil({ at }, at + 4 * M, 5, at + 10 * M).until).toBe(at + 15 * M);
+    expect(extendUntil({ at, extUntil: at + 100 * M }, null, 60, at + 90 * M)).toEqual({ until: at + 120 * M, capped: true });
+  });
+  it("reads the minutes", () => {
+    expect(["5", "(5)", "5 menit", "2,5", "0.5"].map(parseMinutes)).toEqual([5, 5, 5, 2.5, 0.5]);
+    expect(["", "0", "-3", "61", "abc", "5 6"].map(parseMinutes)).toEqual([null, null, null, null, null, null]);
   });
 });
