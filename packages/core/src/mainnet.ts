@@ -120,6 +120,12 @@ export interface MainnetOptions {
   /** Last resort when the block height cannot be read: a transaction not seen after this long counts as not landed. */
   landTimeoutMs?: number;
   retryMs?: number;
+  /** Buy orders at most, when a landed buy failed on slippage (nothing bought, only its fee). */
+  buyTries?: number;
+  /** Jupiter Swap V2, used when V1 has no route for a token. */
+  orderUrl?: string;
+  /** A token V1 does not route is bought only if selling it right back would lose at most this share. */
+  maxRoundTrip?: number;
 }
 
 /** What one landed transaction did to the wallet. */
@@ -145,6 +151,8 @@ export type SellResult =
   | { status: "fail"; why: string; tries: number; lamports: number };
 
 class NoRoute extends Error {}
+/** An unsigned order. `requestId`: from Swap V2, so Jupiter's /execute also sends it. */
+interface Order { tx: string; route: string; lastValid: number | null; requestId?: string }
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 interface TokenBal { mint: string; owner?: string; uiTokenAmount: { amount: string; decimals?: number } }
 interface TxMeta { err: unknown; fee: number; preBalances: number[]; postBalances: number[]; preTokenBalances?: TokenBal[]; postTokenBalances?: TokenBal[]; logMessages?: string[] }
@@ -152,7 +160,7 @@ interface TxMeta { err: unknown; fee: number; preBalances: number[]; postBalance
 export class MainnetTrader {
   private readonly o: Required<MainnetOptions>;
   constructor(o: MainnetOptions) {
-    this.o = { swapUrls: ["https://lite-api.jup.ag/swap/v1", "https://api.jup.ag/swap/v1"], fetchFn: fetch, slippageBps: 1500, priorityLamports: 500_000, sellWindowMs: 120_000, pollMs: 1500, landTimeoutMs: 90_000, retryMs: 2000, ...o };
+    this.o = { swapUrls: ["https://lite-api.jup.ag/swap/v1", "https://api.jup.ag/swap/v1"], fetchFn: fetch, slippageBps: 1500, priorityLamports: 500_000, sellWindowMs: 120_000, pollMs: 1500, landTimeoutMs: 90_000, retryMs: 2000, buyTries: 2, orderUrl: "https://api.jup.ag/swap/v2", maxRoundTrip: 0.25, ...o };
   }
   get address(): string { return this.o.wallet.address; }
 
@@ -169,20 +177,32 @@ export class MainnetTrader {
   }
 
   /** Buys `sol` SOL worth of the token. Sent once: never re-built after it may have landed. */
-  async buy(mint: string, sol: number): Promise<BuyResult> {
+  /**
+   * Buys once. A buy that landed but failed on slippage bought nothing, so a fresh order is built (at most `buyTries` in all)
+   * while `again()` says the trade is still worth it; a buy that may still land is never rebuilt.
+   * `lamports` includes the fees of the failed tries.
+   */
+  async buy(mint: string, sol: number, again: () => boolean = () => true): Promise<BuyResult> {
     const lamports = BigInt(Math.round(sol * 1e9));
-    let order: { tx: string; route: string; lastValid: number | null };
-    try { order = await this.buildWhenListed(WSOL_MINT, mint, lamports); } catch (e) { return { status: "fail", why: (e as Error).message, sig: null, lamports: 0 }; }
-    let signed: { tx: string; sig: string };
-    try { signed = signTx(order.tx, this.o.wallet); } catch (e) { return { status: "fail", why: (e as Error).message, sig: null, lamports: 0 }; }
-    const land = await this.sendAndWait(signed, order.lastValid);
-    if (land.state === "unknown") return { status: "unknown", why: land.why, sig: signed.sig };
-    if (land.state === "dropped") return { status: "fail", why: "transaksi tidak masuk blok", sig: signed.sig, lamports: 0 };
-    const got = await this.landed(signed.sig, mint, order.route);
-    if (!got) return { status: "unknown", why: "transaksi masuk tapi isinya belum terbaca", sig: signed.sig };
-    if (land.err !== null) return { status: "fail", why: simError({ err: land.err, logs: got.logs }), sig: signed.sig, lamports: got.l.lamports };
-    if (got.l.tokensRaw <= 0n) return { status: "fail", why: "token tidak diterima", sig: signed.sig, lamports: got.l.lamports };
-    return { status: "ok", ...got.l };
+    let spent = 0;
+    for (let n = 1; ; n++) {
+      let order: Order;
+      try { order = await this.buildWhenListed(WSOL_MINT, mint, lamports); } catch (e) { return { status: "fail", why: (e as Error).message, sig: null, lamports: spent }; }
+      let signed: { tx: string; sig: string };
+      try { signed = signTx(order.tx, this.o.wallet); } catch (e) { return { status: "fail", why: (e as Error).message, sig: null, lamports: spent }; }
+      const land = await this.sendAndWait(signed, order.lastValid, order.requestId);
+      if (land.state === "unknown") return { status: "unknown", why: land.why, sig: signed.sig };
+      if (land.state === "dropped") return { status: "fail", why: "transaksi tidak masuk blok", sig: signed.sig, lamports: spent };
+      const got = await this.landed(signed.sig, mint, order.route);
+      if (!got) return { status: "unknown", why: "transaksi masuk tapi isinya belum terbaca", sig: signed.sig };
+      if (land.err !== null) {
+        const why = simError({ err: land.err, logs: got.logs });
+        if (/slippage/.test(why) && got.l.tokensRaw <= 0n && n < this.o.buyTries && again()) { spent += got.l.lamports; continue; }
+        return { status: "fail", why: n > 1 ? `${why} (${n}x dicoba)` : why, sig: signed.sig, lamports: got.l.lamports + spent };
+      }
+      if (got.l.tokensRaw <= 0n) return { status: "fail", why: "token tidak diterima", sig: signed.sig, lamports: got.l.lamports + spent };
+      return { status: "ok", ...got.l, lamports: got.l.lamports + spent, costLamports: got.l.costLamports - spent };
+    }
   }
 
   /** Sells every token of this mint in the wallet; rebuilds and re-sends at the price of the moment until `sellWindowMs`. Then closes the empty account. */
@@ -218,7 +238,7 @@ export class MainnetTrader {
         try {
           const order = await this.build(mint, WSOL_MINT, amount);
           const signed = signTx(order.tx, this.o.wallet);
-          const land = await this.sendAndWait(signed, order.lastValid);
+          const land = await this.sendAndWait(signed, order.lastValid, order.requestId);
           if (land.state === "landed") {
             const got = await this.landed(signed.sig, mint, order.route);
             if (land.err === null && got) {
@@ -277,10 +297,18 @@ export class MainnetTrader {
 
   /**
    * Sends and re-sends one signed transaction until it shows up confirmed, or its blockhash has expired (then it can no
-   * longer land: "dropped"). "unknown" only when neither could be told.
+   * longer land: "dropped"). "unknown" only when neither could be told. A V2 order also goes through Jupiter's /execute:
+   * the same signed transaction, so it can land only once whoever sends it.
    */
-  private async sendAndWait(s: { tx: string; sig: string }, lastValid: number | null): Promise<{ state: "landed"; err: unknown } | { state: "dropped" } | { state: "unknown"; why: string }> {
-    const send = () => this.o.rpc<string>("sendTransaction", [s.tx, { encoding: "base64", skipPreflight: true, maxRetries: 0 }]).catch(() => null);
+  private async sendAndWait(s: { tx: string; sig: string }, lastValid: number | null, requestId?: string): Promise<{ state: "landed"; err: unknown } | { state: "dropped" } | { state: "unknown"; why: string }> {
+    let executing = false;
+    const execute = () => {
+      if (!requestId || executing) return;
+      executing = true;
+      void this.o.fetchFn(this.o.orderUrl + "/execute", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ signedTransaction: s.tx, requestId }), signal: AbortSignal.timeout(30_000) })
+        .then((r) => r.body?.cancel()).catch(() => null).finally(() => { executing = false; });
+    };
+    const send = () => { execute(); return this.o.rpc<string>("sendTransaction", [s.tx, { encoding: "base64", skipPreflight: true, maxRetries: 0 }]).catch(() => null); };
     const t0 = Date.now();
     await send();
     for (let i = 1; ; i++) {
@@ -311,7 +339,40 @@ export class MainnetTrader {
     }
   }
 
-  private async build(input: string, output: string, amount: bigint): Promise<{ tx: string; route: string; lastValid: number | null }> {
+  /** Swap V1 first (own priority fee); a token it does not route goes to Swap V2. */
+  private async build(input: string, output: string, amount: bigint): Promise<Order> {
+    try { return await this.buildV1(input, output, amount); } catch (e) { if (!(e instanceof NoRoute)) throw e; }
+    const o = await this.orderV2(input, output, amount, true);
+    if (input === WSOL_MINT) {
+      // some tokens can be bought but not sold: ask for the way back before paying
+      const back = await this.orderV2(output, WSOL_MINT, o.out, false).catch((e) => { throw e instanceof NoRoute ? new NoRoute("token bisa dibeli tapi tidak bisa dijual: tidak dibeli") : e; });
+      const loss = 1 - Number(back.out) / Number(amount);
+      if (!(loss <= this.o.maxRoundTrip)) throw new Error(`beli lalu jual langsung rugi ${(loss * 100).toFixed(0)}%: tidak dibeli`);
+    }
+    return { tx: o.tx, route: o.route, lastValid: o.lastValid, requestId: o.requestId };
+  }
+
+  private async orderV2(input: string, output: string, amount: bigint, forWallet: boolean): Promise<Order & { requestId: string; out: bigint }> {
+    const url = `${this.o.orderUrl}/order?inputMint=${input}&outputMint=${output}&amount=${amount}&slippageBps=${this.o.slippageBps}&excludeRouters=jupiterz${forWallet ? `&taker=${this.address}` : ""}`;
+    let why = "";
+    for (let i = 0; i < 3; i++) {
+      let res: Response;
+      try { res = await this.o.fetchFn(url, { signal: AbortSignal.timeout(5000) }); } catch (e) { why = `Jupiter tidak terhubung (${(e as Error).message})`; continue; }
+      if (res.status === 429 || res.status >= 500) { why = `Jupiter HTTP ${res.status}`; await res.body?.cancel(); await sleep(this.o.retryMs); continue; }
+      const j = (await res.json().catch(() => ({}))) as { inputMint?: string; outputMint?: string; inAmount?: string; outAmount?: string; transaction?: string | null; requestId?: string; router?: string; swapType?: string; lastValidBlockHeight?: string | number; error?: string; errorMessage?: string; routePlan?: { swapInfo?: { label?: string } }[] };
+      if (!res.ok || !j.outAmount || j.outAmount === "0") {
+        const msg = String(j.error ?? j.errorMessage ?? "");
+        if (res.ok || /quote|route|tradable/i.test(msg)) throw new NoRoute("tidak ada rute untuk token ini");
+        throw new Error(`Jupiter HTTP ${res.status} ${msg.slice(0, 80)}`.trim());
+      }
+      if (j.inputMint !== input || j.outputMint !== output || j.inAmount !== String(amount)) throw new Error("order Jupiter tidak sesuai permintaan");
+      if (forWallet && (!j.transaction || !j.requestId)) throw new Error(`order kosong dari Jupiter ${String(j.errorMessage ?? "").slice(0, 80)}`.trim());
+      return { tx: j.transaction ?? "", requestId: j.requestId ?? "", out: BigInt(j.outAmount), lastValid: Number(j.lastValidBlockHeight) || null, route: (j.routePlan ?? []).map((r) => r.swapInfo?.label ?? "?").join(" > ").replace(/,/g, " ") || (j.router ?? "?") };
+    }
+    throw new Error(why);
+  }
+
+  private async buildV1(input: string, output: string, amount: bigint): Promise<Order> {
     const q = await this.api<{ outAmount?: string; routePlan?: { swapInfo?: { label?: string } }[] }>(
       `/quote?inputMint=${input}&outputMint=${output}&amount=${amount}&slippageBps=${this.o.slippageBps}&restrictIntermediateTokens=true`);
     const s = await this.api<{ swapTransaction?: string; lastValidBlockHeight?: number }>("/swap", {
@@ -333,7 +394,8 @@ export class MainnetTrader {
       const j = (await res.json().catch(() => ({}))) as T & { errorCode?: string; error?: string };
       if (res.ok) return j;
       const code = `${j.errorCode ?? ""} ${typeof j.error === "string" ? j.error : ""}`.trim();
-      if (/NOT_TRADABLE|NO_ROUTES|COULD_NOT_FIND_ANY_ROUTE|no routes? found/i.test(code)) throw new NoRoute("tidak ada rute untuk token ini");
+      if (/NOT_TRADABLE/i.test(code)) throw new NoRoute("Jupiter tidak mau memperdagangkan token ini (not tradable)");
+      if (/NO_ROUTES|COULD_NOT_FIND_ANY_ROUTE|no routes? found/i.test(code)) throw new NoRoute("tidak ada rute untuk token ini");
       throw new Error(`Jupiter HTTP ${res.status} ${code}`.trim());
     }
     throw new Error(why);

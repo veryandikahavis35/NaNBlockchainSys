@@ -123,7 +123,8 @@ describe("MainnetBook", () => {
 // ---------------------------------------------------------------- trader against a fake chain
 const MINT = base58(Buffer.alloc(32, 11)), ACC = base58(Buffer.alloc(32, 12)), TOKEN_PROG = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", WS = "So11111111111111111111111111111111111111112";
 interface Chain { tokens: bigint; lamports: number; height: number; sent: Map<string, number>; txs: Map<string, { err: unknown; pre: number; post: number; preT: bigint; postT: bigint }>; plan: ("land" | "fail" | "drop" | "lost")[] }
-function fakeChain(w: MainnetWallet, c: Chain) {
+interface V2 { back: number | null; calls: string[]; executed: string[] } // back: SOL (lamports) a sell of everything returns, null = cannot be sold
+function fakeChain(w: MainnetWallet, c: Chain, v2?: V2) {
   const orders = new Map<number, bigint>(); // order id -> tokens it sells
   const rpc = async <T,>(m: string, p: unknown[]): Promise<T> => {
     const r = (x: unknown) => x as T;
@@ -156,8 +157,18 @@ function fakeChain(w: MainnetWallet, c: Chain) {
     throw new Error("rpc " + m);
   };
   let quoted = 0n; // token amount of the last sell quote
-  const fetchFn = (async (url: string) => {
+  const fetchFn = (async (url: string, init?: RequestInit) => {
     const body = (o: unknown) => new Response(JSON.stringify(o), { status: 200 });
+    if (v2 && url.includes("/swap/v1/")) return new Response(JSON.stringify({ errorCode: "TOKEN_NOT_TRADABLE", error: "not tradable" }), { status: 400 });
+    if (v2 && url.endsWith("/execute")) { v2.executed.push((JSON.parse(String(init?.body)) as { requestId: string }).requestId); return body({ status: "Success" }); }
+    if (v2) {
+      const p = new URL(url).searchParams, sell = p.get("outputMint") === WS, amt = p.get("amount")!;
+      v2.calls.push(`${sell ? "jual" : "beli"}${p.get("taker") ? "+dompet" : ""}`);
+      if (sell && v2.back === null) return new Response(JSON.stringify({ error: "Failed to get quotes" }), { status: 400 });
+      const t = Buffer.from(fakeTx([w.address], 1), "base64"), id = Math.floor(Math.random() * 2 ** 32); t.writeUInt32LE(id, t.length - 40);
+      orders.set(id, sell ? BigInt(amt) : 0n);
+      return body({ inputMint: p.get("inputMint"), outputMint: p.get("outputMint"), inAmount: amt, outAmount: sell ? String(v2.back) : "1000000000", router: "metis", requestId: "r" + v2.calls.length, lastValidBlockHeight: String(c.height + 150), ...(p.get("taker") ? { transaction: t.toString("base64") } : {}) });
+    }
     if (url.includes("/quote")) { if (!url.includes(`inputMint=${WS}`)) quoted = BigInt(/amount=(\d+)/.exec(url)![1]!); return body({ outAmount: "1", routePlan: [{ swapInfo: { label: "Pump.fun" } }] }); }
     const tx = Buffer.from(fakeTx([w.address], 1), "base64"), id = Math.floor(Math.random() * 2 ** 32); tx.writeUInt32LE(id, tx.length - 40); // fresh message per order
     orders.set(id, quoted);
@@ -180,10 +191,38 @@ describe("MainnetTrader", () => {
     expect(c.sent.size).toBe(1); // re-sent maybe, but always the same signed transaction
     expect(c.tokens).toBe(0n);
   });
-  it("a buy refused on chain costs its fee", async () => {
-    const r = await fakeChain(w, chain(["fail"])).buy(MINT, 0.03);
+  it("a buy refused on chain twice costs both fees", async () => {
+    const c = chain(["fail", "fail"]), r = await fakeChain(w, c).buy(MINT, 0.03);
+    expect(r).toMatchObject({ status: "fail", lamports: -1_010_000 });
+    expect((r as { why: string }).why).toMatch(/slippage.*2x/);
+    expect(c.sent.size).toBe(2);
+  });
+  it("after a slippage failure a fresh order is bought, its fee counted", async () => {
+    const c = chain(["fail"]), r = await fakeChain(w, c).buy(MINT, 0.03);
+    expect(r).toMatchObject({ status: "ok", tokensRaw: 1_000_000_000n, lamports: -(30_000_000 + 505_000 + 2_039_280) - 505_000 });
+    expect(c.sent.size).toBe(2);
+    const clean = await fakeChain(w, chain()).buy(MINT, 0.03); // the failed try changes the price paid per token not at all
+    expect(r.status === "ok" && landedSwapPrice(r)).toBe(clean.status === "ok" && landedSwapPrice(clean));
+  });
+  it("a token V1 does not route is bought and sold through Swap V2", async () => {
+    const c = chain(), v2: V2 = { back: 29_000_000, calls: [], executed: [] }, t = fakeChain(w, c, v2);
+    expect(await t.buy(MINT, 0.03)).toMatchObject({ status: "ok", tokensRaw: 1_000_000_000n, route: "metis" });
+    expect(v2.calls).toEqual(["beli+dompet", "jual"]); // the way back is checked before paying
+    expect(v2.executed).toEqual(["r1"]);
+    expect(c.sent.size).toBe(1);
+    expect(await t.sell(MINT)).toMatchObject({ status: "ok", tries: 1 });
+    expect(c.tokens).toBe(0n);
+  });
+  it("a token that cannot be sold, or only at a big loss, is not bought", async () => {
+    const c = chain();
+    expect(await fakeChain(w, c, { back: null, calls: [], executed: [] }).buy(MINT, 0.03)).toMatchObject({ status: "fail", why: expect.stringMatching(/tidak bisa dijual/), lamports: 0 });
+    expect(await fakeChain(w, c, { back: 15_000_000, calls: [], executed: [] }).buy(MINT, 0.03)).toMatchObject({ status: "fail", why: expect.stringMatching(/rugi 50%/), lamports: 0 });
+    expect(c.sent.size).toBe(0);
+  });
+  it("no second order when the trade is no longer wanted", async () => {
+    const c = chain(["fail"]), r = await fakeChain(w, c).buy(MINT, 0.03, () => false);
     expect(r).toMatchObject({ status: "fail", lamports: -505_000 });
-    expect((r as { why: string }).why).toMatch(/slippage/);
+    expect(c.sent.size).toBe(1);
   });
   it("sells everything, retries after a failure, and closes the empty account", async () => {
     const c = chain(), t = fakeChain(w, c);

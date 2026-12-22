@@ -1201,7 +1201,9 @@ async function live(minutes: number) {
     if (no) { say(`[mainnet] ${pre(T)} tidak beli ${label(mint)}: ${no}`, `${tgHead("💰", T.label, "MAINNET TIDAK BELI")}\n${tgTokShort(mint)}\n❕ ${esc(no)}`); return; }
     mBook.open({ key, label: T.label, mint, name: names.get(mint) ?? "", state: "buying", at: Date.now(), buySig: null, usd: MAINNET.usd, lamports: 0, sp });
     console.log(`[mainnet] ${pre(T)} BELI ${label(mint)} $${MAINNET.usd} (${needSol.toFixed(4)} SOL)…`);
-    const r: BuyResult = await main.buy(mint, needSol).catch((e: Error) => ({ status: "fail" as const, why: e.message, sig: null, lamports: 0 }));
+    // a second order after a slippage failure only while he still holds and his buy is under 45 s old
+    const again = () => { const s = T.state.get(mint); return !!s && !!mBook?.enabled && !control.stopped && s.pos > s.peak * 0.1 && Date.now() - s.firstBuy * 1000 < 45_000; };
+    const r: BuyResult = await main.buy(mint, needSol, again).catch((e: Error) => ({ status: "fail" as const, why: e.message, sig: null, lamports: 0 }));
     if (r.status === "ok") {
       const px = landedPrice(r), sup = await supplyOf(mint), mc = px && sup ? px * sp * sup : null, paperPx = T.state.get(mint)?.paper?.buyPx;
       mBook.update(key, (p) => { p.state = "open"; p.buySig = r.sig; p.lamports = r.lamports; if (px) p.entryPx = px; if (mc) p.entryMc = mc; });
