@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { MainnetBook, MainnetTrader, landedSwapPrice, base58, base58Decode, closeAccountTx, dayKey, extendUntil, parseMinutes, loadWallet, parseTx, signTx, walletFromSeed, type MainnetWallet } from "../src/index.ts";
+import { MainnetBook, MainnetTrader, landedSwapPrice, base58, base58Decode, closeAccountTx, dayKey, extendUntil, parseMinutes, parseLossUsd, loadWallet, parseTx, signTx, walletFromSeed, type MainnetWallet } from "../src/index.ts";
 
 // RFC 8032 test vector 1
 const SEED = Buffer.from("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", "hex");
@@ -113,6 +113,30 @@ describe("MainnetBook", () => {
     expect(b.refuse(0.04, 0.03)).toMatch(/kurang/);
     expect(b.refuse(null, 0.03)).toMatch(/tidak terbaca/);
     expect(b.refuse(0.06, 0.03)).toBeNull();
+  });
+  it("sleep mode: allows one more trade while any limit is left, counts profit, waits for open positions, survives midnight", () => {
+    const f = join(tmp(), "m.json"); let now = Date.parse("2026-12-18T16:00:00Z"); // 23:00 WIB
+    const b = new MainnetBook(f, { ...limits, dailyLossUsd: 100, maxOpen: 2 }, () => now);
+    b.on(); b.open(pos("old1")); b.open(pos("old2"));
+    b.startSleep(4);
+    expect(b.data.sleep).toMatchObject({ limitUsd: 4, pnlUsd: 0, trades: 0 });
+    b.close("old1", -3); expect(b.refuse(1, 0.03)).toMatch(/maksimal 1 selama mode tidur/);
+    b.close("old2", 1); // net -2
+    now += 2 * 3_600_000; // next WIB day: the daily result starts over, the sleep count does not
+    expect(b.refuse(1, 0.03)).toBeNull();
+    expect(b.data).toMatchObject({ pnlUsd: 0, sleep: { pnlUsd: -2 } });
+    b.open(pos("k1")); b.close("k1", -1); // net -3: $1 left
+    expect(b.sleepHit).toBe(false); expect(b.refuse(1, 0.03)).toBeNull();
+    b.open(pos("k2")); b.close("k2", -3); // past the limit
+    expect(b.sleepHit).toBe(true); expect(b.enabled).toBe(true); expect(b.refuse(1, 0.03)).toMatch(/mode tidur \$4 sudah tercapai/);
+    b.off(); expect(b.data.sleep).toBeUndefined(); expect(b.refuse(1, 0.03)).toMatch(/mati/);
+    b.on(); expect(b.maxOpen).toBe(2);
+    b.startSleep(5); const c = new MainnetBook(f, limits, () => now); // a restart ends it and is OFF
+    expect(c.enabled).toBe(false); expect(c.sleepLost?.limitUsd).toBe(5); expect(c.data.sleep).toBeUndefined();
+  });
+  it("reads the loss limit the way a person types it", () => {
+    for (const [s, n] of [["4", 4], ["$4", 4], ["4,5", 4.5], ["4 dollar", 4], ["(4)", 4]] as const) expect(parseLossUsd(s)).toBe(n);
+    for (const s of ["", "0", "-4", "abc", "4 5", "99999"]) expect(parseLossUsd(s)).toBeNull();
   });
   it("counts days in WIB", () => {
     expect(dayKey(Date.parse("2026-12-18T16:59:00Z"))).toBe("2026-12-18");

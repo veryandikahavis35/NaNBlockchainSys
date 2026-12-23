@@ -439,7 +439,14 @@ export function parseMinutes(s: string): number | null {
 }
 /** Profit goal of the real-money trades. Only reset on the user's request (`resetGoal`), never by a restart or new code. */
 export interface MainnetGoal { goalUsd: number; since: string; pnlUsd: number; trades: number; wins: number; reached: string | null }
-export interface MainnetBookData { day: string; pnlUsd: number; trades: number; positions: MainnetPosition[]; goal?: MainnetGoal; goalsDone?: MainnetGoal[] }
+/** Sleep mode (/modetidur N): net result since it was switched on. Its own count, so midnight does not reset it. */
+export interface MainnetSleep { limitUsd: number; since: string; pnlUsd: number; trades: number }
+export interface MainnetBookData { day: string; pnlUsd: number; trades: number; positions: MainnetPosition[]; goal?: MainnetGoal; goalsDone?: MainnetGoal[]; sleep?: MainnetSleep }
+/** "4", "$4", "4,5", "4 dollar" → dollars; null when it is not a usable loss limit. */
+export function parseLossUsd(s: string): number | null {
+  const m = /^\(?\$?\s*(\d+(?:[.,]\d+)?)\s*(?:\$|usd|dollar|dolar)?\)?$/i.exec(s.trim()), n = m ? Number(m[1]!.replace(",", ".")) : NaN;
+  return n >= 0.1 && n <= 1000 ? n : null;
+}
 
 /** Calendar day in the given offset (WIB = +7). */
 export const dayKey = (ms: number, offsetH = 7) => new Date(ms + offsetH * 3_600_000).toISOString().slice(0, 10);
@@ -453,11 +460,14 @@ export class MainnetBook {
   data: MainnetBookData;
   /** True right after the close that first reached the goal. */
   goalReachedNow = false;
+  /** Sleep mode that a restart ended (every start is OFF). */
+  sleepLost: MainnetSleep | null = null;
   constructor(readonly file: string, readonly limits: { usd: number; dailyLossUsd: number; maxOpen: number; reserveSol: number; goalUsd?: number }, private readonly now = () => Date.now()) {
     let d: MainnetBookData | null = null;
     if (existsSync(file)) { try { d = JSON.parse(readFileSync(file, "utf8")) as MainnetBookData; } catch { throw new Error(`${file} rusak: periksa dulu, posisi uang asli bisa tercatat di sana`); } }
     this.data = d ?? { day: dayKey(this.now()), pnlUsd: 0, trades: 0, positions: [] };
     this.roll();
+    if (this.data.sleep) { this.sleepLost = this.data.sleep; delete this.data.sleep; this.save(); }
     if (!this.data.goal) { this.data.goal = this.newGoal(); this.save(); }
   }
   private newGoal(): MainnetGoal { return { goalUsd: this.limits.goalUsd ?? 50, since: new Date(this.now()).toISOString(), pnlUsd: 0, trades: 0, wins: 0, reached: null }; }
@@ -470,6 +480,17 @@ export class MainnetBook {
     try { writeSync(fd, JSON.stringify(this.data, null, 1)); fsyncSync(fd); } finally { closeSync(fd); }
     renameSync(tmp, this.file);
   }
+  /** Switches real buying on in sleep mode; the count starts at $0. */
+  startSleep(limitUsd: number) { this.data.sleep = { limitUsd, since: new Date(this.now()).toISOString(), pnlUsd: 0, trades: 0 }; this.enabled = true; this.save(); }
+  /** Normal mode, without the sleep limit. */
+  on() { this.enabled = true; this.dropSleep(); }
+  /** No new real buys until the user switches it on again. Selling is not touched. */
+  off() { this.enabled = false; this.dropSleep(); }
+  private dropSleep() { if (this.data.sleep) { delete this.data.sleep; this.save(); } }
+  /** Net loss since sleep mode started is at its limit (less than a cent left counts as reached). */
+  get sleepHit(): boolean { const s = this.data.sleep; return !!s && s.pnlUsd < -s.limitUsd + 0.01; }
+  /** One position at a time in sleep mode: two could lose together, far past the limit. */
+  get maxOpen(): number { return this.data.sleep ? 1 : this.limits.maxOpen; }
   /** Loss of the day reached? */
   get limitHit(): boolean { this.roll(); return this.data.pnlUsd <= -this.limits.dailyLossUsd; }
   /** Why a new buy is not allowed now, or null. */
@@ -477,7 +498,8 @@ export class MainnetBook {
     this.roll();
     if (!this.enabled) return "mainnet mati (/mainnetlanjut untuk menyalakan)";
     if (this.limitHit) return `batas rugi harian $${this.limits.dailyLossUsd} sudah tercapai (hari ini ${this.data.pnlUsd.toFixed(2)})`;
-    if (this.data.positions.length >= this.limits.maxOpen) return `sudah ada ${this.data.positions.length} posisi uang asli terbuka (maksimal ${this.limits.maxOpen})`;
+    if (this.sleepHit) return `batas rugi mode tidur $${this.data.sleep!.limitUsd} sudah tercapai`;
+    if (this.data.positions.length >= this.maxOpen) return `sudah ada ${this.data.positions.length} posisi uang asli terbuka (maksimal ${this.maxOpen}${this.data.sleep ? " selama mode tidur" : ""})`;
     if (balanceSol === null) return "saldo dompet tidak terbaca";
     if (balanceSol < needSol + this.limits.reserveSol) return `saldo dompet ${balanceSol.toFixed(4)} SOL kurang (perlu ${(needSol + this.limits.reserveSol).toFixed(4)} SOL termasuk cadangan biaya)`;
     return null;
@@ -492,6 +514,7 @@ export class MainnetBook {
     this.goalReachedNow = false;
     if (pnlUsd !== null) {
       this.data.pnlUsd += pnlUsd; this.data.trades++;
+      if (this.data.sleep) { this.data.sleep.pnlUsd += pnlUsd; this.data.sleep.trades++; }
       const g = this.goal;
       g.pnlUsd += pnlUsd; g.trades++; if (pnlUsd > 0) g.wins++;
       if (!g.reached && g.pnlUsd >= g.goalUsd) { g.reached = new Date(this.now()).toISOString(); this.goalReachedNow = true; }

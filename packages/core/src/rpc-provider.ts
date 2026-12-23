@@ -1,5 +1,6 @@
 import WebSocket from "ws";
 import { backoffDelayMs } from "./backoff.ts";
+import { isQuotaError } from "./helius-usage.ts";
 import type { Metrics } from "./metrics.ts";
 import type { GetSignaturesOptions, ProviderStatus, SolanaProvider } from "./provider.ts";
 import { RateLimiter } from "./rate-limiter.ts";
@@ -18,6 +19,8 @@ export interface RpcProviderOptions {
   log?: { info: (o: object, m?: string) => void; warn: (o: object, m?: string) => void };
   /** Highest transaction version to request (mainnet has v1 transactions as of 2026-12). */
   maxTxVersion?: number;
+  /** The provider refused a call because the credit quota is used up. */
+  onQuotaExhausted?: () => void;
   /** For tests. */
   fetchFn?: typeof fetch;
 }
@@ -238,6 +241,7 @@ export class SolanaRpcProvider implements SolanaProvider {
         if (res.status === 429) {
           this.opts.metrics?.inc("rpc_429");
           this.on429();
+          if (this.opts.onQuotaExhausted && isQuotaError(429, await res.text().catch(() => ""))) this.opts.onQuotaExhausted();
           const ra = Number(res.headers.get("retry-after"));
           throw new RpcError("HTTP 429 rate limited", 429, true, Number.isFinite(ra) && ra > 0 ? ra * 1000 : undefined);
         }

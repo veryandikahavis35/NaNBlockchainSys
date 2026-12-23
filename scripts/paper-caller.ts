@@ -22,7 +22,7 @@
  */
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { AccountWatch, DryRunner, MainnetBook, extendUntil, parseMinutes, MainnetTrader, landedSwapPrice as landedPrice, loadWallet, type BuyResult, type SellResult, LogStream, Metrics, SolanaRpcProvider, TelegramBot, TxFetcher, isOpen, loadControl, loadPositions, resumeAt, saveControl, savePositions, short, toSaved, base58 as b58, decodeCurve, swapPrice, pumpTradeEvents, judge, parseMinHolders, summarize, type FilterRow, type LogEvent, type Tally, type Verdict, type CicilSnap, type CicilTodo, type RpcTransaction, type DryResult, type SavedPosition, type SignatureInfo } from "@swi/core";
+import { AccountWatch, tradeKey, keySignature, QuotaGuard, fetchUsage, isQuotaError, DryRunner, MainnetBook, extendUntil, parseMinutes, parseLossUsd, MainnetTrader, landedSwapPrice as landedPrice, loadWallet, type BuyResult, type SellResult, LogStream, Metrics, SolanaRpcProvider, TelegramBot, TxFetcher, isOpen, loadControl, loadPositions, resumeAt, saveControl, savePositions, short, toSaved, base58 as b58, decodeCurve, swapPrice, pumpTradeEvents, judge, parseMinHolders, summarize, type FilterRow, type LogEvent, type Tally, type Verdict, type CicilSnap, type CicilTodo, type RpcTransaction, type DryResult, type SavedPosition, type SignatureInfo } from "@swi/core";
 
 const MODE = process.argv[2] ?? "backtest";
 const ARG = Number(process.argv[3] ?? (MODE === "live" ? 0 : 400));
@@ -170,6 +170,12 @@ const rpcMetrics = new Metrics();
 const rpcUse: Record<string, number> = {};
 /** Pages (100 successful txs each) read to learn a noisy wallet; 30 covered about 8 hours of cupsey. */
 const NOISY_PAGES = Number(process.env.PAPER_NOISY_PAGES ?? 30);
+/** Helius credits: warning from HELIUS_WARN_PCT % used, needs HELIUS_PROJECT_ID; an empty quota is noticed without it too. */
+const quota = new QuotaGuard(Number(process.env.HELIUS_WARN_PCT ?? 98));
+let onQuotaHit: (() => void) | null = null; // set by live()
+const quotaHit = () => { if (quota.hit()) onQuotaHit?.(); };
+/** Looks at a refused answer outside the shared queue without using up its body. */
+const quotaLook = async (r: Response) => { if (r.status === 429 && isQuotaError(429, await r.clone().text().catch(() => ""))) quotaHit(); };
 const useRpc = (tag: string) => { rpcUse[tag] = (rpcUse[tag] ?? 0) + 1; };
 const provider = new SolanaRpcProvider({
   name: "rpc",
@@ -178,6 +184,7 @@ const provider = new SolanaRpcProvider({
   maxRps: Number(process.env.RPC_MAX_RPS ?? 5),
   metrics: rpcMetrics,
   log: quiet,
+  onQuotaExhausted: () => quotaHit(),
 });
 const chatIds = (process.env.TELEGRAM_ALLOWED_CHAT_IDS ?? "").split(",").map((s) => s.trim()).filter((s) => /^-?\d+$/.test(s)).map(Number);
 const tg = MODE === "live" && process.env.TELEGRAM_BOT_TOKEN && chatIds.length
@@ -369,7 +376,8 @@ function ownerDeltas(tx: RpcTransaction, mint: string): Map<string, number> {
 const FITUR_FILE = "targets/paper-fitur.jsonl";
 const FITUR_ON = process.env.PAPER_FITUR !== "0";
 const FITUR_AT = [0, 15, 30, 45, 60, 90, 120, 180, 240, 300, 420, 600]; // seconds after our entry
-const FITUR_FLOW_UNTIL = 240, FITUR_FLOW_TXS = 15, FITUR_HOLDERS_AT = new Set([0, 60, 180]);
+/** Buy/sell flow is the costly part (1 call per tx read): until 2026-12-24 8 times x 15 txs per trade, now 3 x 8 to save Helius credits. */
+const FITUR_FLOW_AT = new Set([0, 60, 180]), FITUR_FLOW_TXS = 8, FITUR_HOLDERS_AT = new Set([0, 60, 180]);
 const fiturWrite = (o: Record<string, unknown>) => { try { mkdirSync("targets", { recursive: true }); appendFileSync(FITUR_FILE, JSON.stringify(o) + "\n"); } catch { /* data log only */ } };
 async function fiturDex(mint: string) {
   try {
@@ -451,16 +459,17 @@ function recordFeatures(o: { label: string; wallet: string; mint: string; key: s
           FITUR_HOLDERS_AT.has(t) ? withTimeout(holderCount(o.mint), 10_000) : Promise.resolve(undefined),
         ]);
         if (!pool && dex?.pool) pool = dex.pool;
-        const curve = cc && t <= FITUR_FLOW_UNTIL ? await fiturCurve(cc.curve).catch(() => null) : null;
-        const flow = pool && t <= FITUR_FLOW_UNTIL ? await withTimeout(fiturFlow(o.mint, pool, lastS, creator), 25_000) : null;
-        lastS = nowS;
+        const deep = FITUR_FLOW_AT.has(t);
+        const curve = cc && deep ? await fiturCurve(cc.curve).catch(() => null) : null;
+        const flow = pool && deep ? await withTimeout(fiturFlow(o.mint, pool, lastS, creator), 25_000) : null, flowSec = nowS - lastS;
+        if (deep) lastS = nowS;
         fiturWrite({
           key: o.key, label: o.label, mint: o.mint, name: names.get(o.mint) ?? "", t, at: new Date().toISOString(), lateMs: Date.now() - (o.entryMs + t * 1000),
           px: px?.price ?? null, rel: px?.price ? +(px.price / o.buyPx - 1).toFixed(4) : null, src: px?.src ?? null,
           ...(t === 0 ? { buyPx: o.buyPx, solUsd: o.sp, hisUsd: +o.hisUsd.toFixed(2), lagMs: o.entryMs - o.hisFirstBuyS * 1000, hourWib: Number(new Date(o.entryMs).toLocaleString("en-GB", { timeZone: TZ, hour: "2-digit", hour12: false })), creator } : {}),
           holders: holders === undefined ? undefined : holders,
-          onCurve: curve ? !curve.complete : cc ? false : null, curveQuote: curve?.realQuote ?? null,
-          dex, pool, flow,
+          onCurve: deep ? (curve ? !curve.complete : cc ? false : null) : undefined, curveQuote: deep ? curve?.realQuote ?? null : undefined,
+          dex, pool, flow: deep ? flow : undefined, flowSec: deep ? flowSec : undefined,
         });
       }
     } catch (e) { console.error(`  fitur ${short(o.mint)}: ${(e as Error).message}`); }
@@ -615,6 +624,7 @@ const PUMP_PROGRAM = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P";
 async function rawRpc<T>(method: string, params: unknown): Promise<T | null> {
   try {
     const r = await fetch(process.env.SOLANA_RPC_URL || "", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), signal: AbortSignal.timeout(6000) });
+    await quotaLook(r);
     return ((await r.json()) as { result?: T }).result ?? null;
   } catch { return null; }
 }
@@ -662,6 +672,7 @@ async function readCurve(mint: string, curve: string, decimals: number, commitme
   if (bc?.value?.owner !== PUMP_PROGRAM) return "notcurve";
   const c = decodeCurve(Buffer.from(bc.value.data[0], "base64"));
   if (!c) return null;
+  if (c.quote === mint) return "notcurve"; // the curve of ANOTHER token that is paired with this one (GPRO, 2026-12-24): its price is not ours
   curveCache.set(mint, { curve, decimals, quote: c.quote });
   if (c.complete || !c.tokenRaw || !c.quoteRaw) return null; // migrated: the curve no longer prices the token
   const [dec, inSol] = await Promise.all([decimalsOf(c.quote), quoteInSol(c.quote)]);
@@ -751,14 +762,14 @@ const rules = `$${USD}/trade, beli +${DELAY}s setelah caller, ${exitRule}${MODE 
 async function backtest(maxTx: number) {
   const sp = await solUsd();
   const solIn = USD / sp;
-  console.log(`PAPER BACKTEST caller ${W}\n${rules}\nDelay diuji: ${DELAYS.join(", ")} dtk\nSOL = $${sp.toFixed(2)} -> $${USD} = ${solIn.toFixed(4)} SOL\n1) Riwayat caller (${maxTx} tx)…`);
+  console.log(`DEVNET BACKTEST caller ${W}\n${rules}\nDelay diuji: ${DELAYS.join(", ")} dtk\nSOL = $${sp.toFixed(2)} -> $${USD} = ${solIn.toFixed(4)} SOL\n1) Riwayat caller (${maxTx} tx)…`);
   const eps = episodes(await walletTrades(maxTx));
   console.log(`   ${eps.length} token dengan beli pertama di dalam sampel\n2) Simulasi…`);
   const holds = eps.filter((e) => e.exit !== null).map((e) => e.exit! - e.firstBuy);
   const pct = (q: number) => fmtDur([...holds].sort((a, b) => a - b)[Math.floor(q * (holds.length - 1))] ?? 0);
   const md: string[] = [];
   const summary: string[] = [];
-  md.push(`# Paper backtest: ikuti caller \`${W}\``, "", `Dibuat ${new Date().toISOString().slice(0, 19).replace("T", " ")} UTC · **simulasi, tanpa uang sungguhan** · ${rules.replace(`beli +${DELAY}s`, `beli +${DELAYS.join("/")}s`)} · SOL $${sp.toFixed(2)}`, "");
+  md.push(`# Devnet backtest: ikuti caller \`${W}\``, "", `Dibuat ${new Date().toISOString().slice(0, 19).replace("T", " ")} UTC · **simulasi, tanpa uang sungguhan** · ${rules.replace(`beli +${DELAY}s`, `beli +${DELAYS.join("/")}s`)} · SOL $${sp.toFixed(2)}`, "");
   md.push(`Lama caller memegang (beli pertama → keluar total): median ${pct(0.5)} · 25% ${pct(0.25)} · 75% ${pct(0.75)} · ${holds.length} token`, "");
   const csv: string[] = ["delay_s,token,nama,beli_caller,hold_caller_s,prediksi_s,status,beli_kita,jual_kita,alasan_jual,harga_beli,harga_jual,pnl_sol,pnl_usd,oracle_pnl_usd"];
   const sections: string[] = [];
@@ -922,7 +933,7 @@ function dailyRanking(list: { w: string; label: string }[], day: string, v: Vari
     ? { t: `${i + 1}. [${r.label}] Tier ${tier(r)} · ${sgn(r.pnl)} (${roi(r).toFixed(1)}%) · ${r.wins}/${r.n} menang · terbaik ${sgn(r.best)} / terburuk ${sgn(r.worst)} · jual otomatis ${sgn(r.plan)} (${r.planN}x) · ikut caller jual ${sgn(r.caller)} (${r.callerN}x)`,
         h: `${icon[tier(r)]} <b>${i + 1}. [${esc(r.label)}] Tier ${tier(r)}</b> · <b>${sgn(r.pnl)}</b> (${roi(r).toFixed(1)}%)\n   ${r.wins}/${r.n} menang · terbaik ${sgn(r.best)} / terburuk ${sgn(r.worst)}\n   jual otomatis ${sgn(r.plan)} (${r.planN}x) · ikut caller jual ${sgn(r.caller)} (${r.callerN}x)` }
     : { t: `${i + 1}. [${r.label}] – tidak ada trade`, h: `⚪ ${i + 1}. [${esc(r.label)}] – tidak ada trade` });
-  const head = `RANKING HARIAN ${day} · ${v === "real" ? "REALISTIS 🧪" : v === "cicil" ? "CICIL PROPORSIONAL 🪜" : "IDEAL"} (paper, $${USD}/trade)`, foot = `Total: ${sgn(tot)} dari ${totN} trade · Tier: A ≥ +10% · B 0..+10% · C −10..0% · D < −10%`;
+  const head = `RANKING HARIAN ${day} · ${v === "real" ? "REALISTIS 🧪" : v === "cicil" ? "CICIL PROPORSIONAL 🪜" : "IDEAL"} (devnet, $${USD}/trade)`, foot = `Total: ${sgn(tot)} dari ${totN} trade · Tier: A ≥ +10% · B 0..+10% · C −10..0% · D < −10%`;
   return { text: [head, ...lines.map((l) => l.t), foot].join("\n"), html: [`🏆 <b>${head}</b>`, ...lines.map((l) => l.h), `<i>${esc(foot)}</i>`].join("\n") };
 }
 
@@ -982,7 +993,7 @@ function updateMin(T: Target) {
 async function live(minutes: number) {
   const sp0 = await solUsd();
   const list = liveTargets();
-  console.log(`PAPER LIVE · ${list.length} target\n${rules}\n${realRules}\nCICIL: dicatat berdampingan · tiap caller jual X% posisinya, kita jual X% sisa kita (≥ 90% = semua) · sisa dijual saat jual otomatis (240 dtk + holder)\nSARINGAN: dicatat berdampingan · lolos jika ${filterRules}\nSOL = $${sp0.toFixed(2)}${tg ? " · alert Telegram aktif" : ""}\naturan: token yang pernah dia beli diikuti lagi hanya jika dia tidak membelinya dalam ${+(REBUY_SEC / 3600).toFixed(2)} jam terakhir (dan kita tidak sedang pegang / membelinya < ${+(REBUY_SEC / 3600).toFixed(2)} jam lalu, termasuk lewat target lain)`);
+  console.log(`DEVNET LIVE · ${list.length} target\n${rules}\n${realRules}\nCICIL: dicatat berdampingan · tiap caller jual X% posisinya, kita jual X% sisa kita (≥ 90% = semua) · sisa dijual saat jual otomatis (240 dtk + holder)\nSARINGAN: dicatat berdampingan · lolos jika ${filterRules}\nSOL = $${sp0.toFixed(2)}${tg ? " · alert Telegram aktif" : ""}\naturan: token yang pernah dia beli diikuti lagi hanya jika dia tidak membelinya dalam ${+(REBUY_SEC / 3600).toFixed(2)} jam terakhir (dan kita tidak sedang pegang / membelinya < ${+(REBUY_SEC / 3600).toFixed(2)} jam lalu, termasuk lewat target lain)`);
   const startedMs = Date.now();
   const saved = loadPositions(POSITIONS_FILE), control = loadControl(CONTROL_FILE);
   const targets: Target[] = [];
@@ -1064,6 +1075,7 @@ async function live(minutes: number) {
       useRpc(tag);
       const ask = () => fetch(process.env.SOLANA_RPC_URL || "https://api.mainnet-beta.solana.com", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), signal: AbortSignal.timeout(6000) });
       let r = await ask();
+      await quotaLook(r);
       for (let i = 1; r.status === 429 && i <= 3; i++) { await r.body?.cancel(); await sleep(400 * i); r = await ask(); }
       const j = (await r.json().catch(() => ({}))) as { result?: R; error?: { message: string } };
       if (j.error || j.result === undefined) throw new Error(`RPC ${method}: ${j.error?.message ?? r.status}`);
@@ -1175,7 +1187,8 @@ async function live(minutes: number) {
     }
   };
   const txLink = (sig: string | null) => (sig ? ` · <a href="https://solscan.io/tx/${sig}">tx</a>` : "");
-  const mainDay = () => (mBook ? `hari ini ${usdSigned(mBook.data.pnlUsd)} (${mBook.data.trades} trade) · batas rugi −$${MAINNET.dailyLossUsd}` : "");
+  const sleepTxt = () => { const s = mBook?.data.sleep; return s ? ` · 😴 mode tidur ${usdSigned(s.pnlUsd)} (batas −$${s.limitUsd})` : ""; };
+  const mainDay = () => (mBook ? `hari ini ${usdSigned(mBook.data.pnlUsd)} (${mBook.data.trades} trade) · batas rugi −$${MAINNET.dailyLossUsd}${sleepTxt()}` : "");
   const mainBase = (lbl: string, mint: string, key: string) => ({ time: new Date().toISOString(), label: lbl, mint, name: names.get(mint) ?? "", key });
   const mainGoalLine = () => {
     if (!mBook) return "";
@@ -1189,16 +1202,51 @@ async function live(minutes: number) {
     say(`[mainnet] 🎉 TARGET MAINNET $${g.goalUsd} TERCAPAI: ${usdSigned(g.pnlUsd)} dari ${g.trades} trade`,
       `🎉 <b>TARGET MAINNET $${g.goalUsd} TERCAPAI</b> · uang asli\n💰 ${usdSigned(g.pnlUsd)} dari ${g.trades} trade (${g.wins} untung)\n📅 Sejak ${esc(g.since.slice(0, 16).replace("T", " "))} UTC\n${mainGoalLine()}\nMainnet tetap jalan seperti biasa; /mainnetstop untuk berhenti.\n<i>/mainnettarget reset → simpan yang lama, mulai target baru</i>`);
   };
+  // ---- Helius quota: warn, let open real positions finish, then stop buying (mainnet only; paper goes on) ----
+  const quotaTxt = () => { const u = quota.usage; return u ? `${u.usedPct.toFixed(1)}% terpakai · sisa ${Math.round(u.left).toLocaleString("id-ID")} kredit${u.resets ? ` · diisi lagi ${u.resets}` : ""}` : "belum terbaca"; };
+  /** Switches real buying off when the quota says so. Selling is never touched. */
+  const quotaStop = () => {
+    if (!mBook?.enabled || !quota.mustStop(mBook.data.positions.length)) return;
+    mBook.off();
+    const why = quota.exhausted ? "kuota Helius habis" : `kuota Helius ${quota.usage!.usedPct.toFixed(1)}% terpakai, tidak ada posisi terbuka`;
+    say(`[mainnet] DIMATIKAN otomatis: ${why}`, `⛔ <b>MAINNET DIMATIKAN OTOMATIS</b>\n${esc(why)}.\nTidak beli baru dengan uang asli sampai kuota tersedia dan kamu kirim /mainnetlanjut.`);
+  };
+  onQuotaHit = () => {
+    const held = mBook?.data.positions ?? [];
+    say(`[peringatan] KUOTA HELIUS HABIS${held.length ? ` · ${held.length} posisi uang asli masih terbuka` : ""}`,
+      [`🚨 <b>KUOTA HELIUS HABIS</b>`, "Bot tidak bisa membaca harga, saldo, maupun menjual sampai kuota tersedia lagi.",
+        ...(held.length ? [`📂 <b>${held.length} posisi uang asli masih terbuka</b>, jual sendiri di Solflare kalau perlu:`, ...held.map((p) => `• ${esc(p.name || short(p.mint))}\n${tgLinks(p.mint)}`)] : ["📭 Tidak ada posisi uang asli."])].join("\n"));
+    quotaStop();
+  };
+  const quotaWarn = () => {
+    const k = mBook?.data.positions.length ?? 0;
+    say(`[peringatan] kuota Helius ${quotaTxt()}`, `⚠️ <b>KUOTA HELIUS HAMPIR HABIS</b>\n${esc(quotaTxt())}\n${!mBook?.enabled ? "Mainnet sedang mati." : k ? `📂 ${k} posisi uang asli dibiarkan sampai terjual, setelah kosong beli otomatis dihentikan.` : "Beli otomatis dihentikan sekarang karena tidak ada posisi terbuka."}`);
+  };
+  /** Sleep mode: once its loss limit is reached nothing new is bought, and mainnet goes off when the last position is sold. */
+  let sleepWaitTold = "";
+  const sleepStop = () => {
+    const s = mBook?.data.sleep;
+    if (!mBook?.enabled || !s || !mBook.sleepHit) return;
+    const k = mBook.data.positions.length, res = `${usdSigned(s.pnlUsd)} dari ${s.trades} trade · batas −$${s.limitUsd}`;
+    if (k) {
+      if (sleepWaitTold !== s.since) { sleepWaitTold = s.since; say(`[mainnet] batas mode tidur tercapai (${res}): menunggu ${k} posisi terjual`, `😴 <b>BATAS RUGI MODE TIDUR TERCAPAI</b>\n${esc(res)}\n📂 ${k} posisi uang asli dibiarkan sampai terjual sesuai aturan. Tidak ada beli baru.`); }
+      return;
+    }
+    mBook.off();
+    say(`[mainnet] DIMATIKAN otomatis: batas mode tidur tercapai (${res})`, `⛔ <b>MAINNET DIMATIKAN · mode tidur selesai</b>\n📊 ${esc(res)}\n📭 Semua posisi uang asli sudah kosong.\nTidak beli lagi sampai kamu nyalakan sendiri: /modetidur <i>angka</i> atau /mainnetlanjut.`);
+  };
   const mainLimitHit = () => {
     if (!mBook) return;
-    mBook.enabled = false;
+    mBook.off();
     say(`[mainnet] batas rugi harian tercapai: mainnet dimatikan (${mainDay()})`, `⛔ <b>MAINNET DIMATIKAN</b>\nBatas rugi harian −$${MAINNET.dailyLossUsd} tercapai (${esc(mainDay())}).\nBisa dinyalakan lagi mulai besok (${TZ_LBL}) dengan /mainnetlanjut.`);
   };
   /** Real buy next to a paper buy, if switched on and within the limits. */
   const mainBuy = async (T: Target, mint: string, key: string, sp: number) => {
     if (!main || !mBook || !key || !MAINNET.labels.has(T.label) || !mBook.enabled) return;
+    quotaStop(); sleepStop(); if (!mBook.enabled) return;
     const needSol = MAINNET.usd / sp, bal = await main.balanceSol().catch(() => null), no = mBook.refuse(bal, needSol);
     if (no) { say(`[mainnet] ${pre(T)} tidak beli ${label(mint)}: ${no}`, `${tgHead("💰", T.label, "MAINNET TIDAK BELI")}\n${tgTokShort(mint)}\n❕ ${esc(no)}`); return; }
+    if (mBook.get(key)) { console.log(`[mainnet] ${pre(T)} tidak beli ${label(mint)}: kode trade sudah dipakai posisi lain`); return; } // never two positions under one key
     mBook.open({ key, label: T.label, mint, name: names.get(mint) ?? "", state: "buying", at: Date.now(), buySig: null, usd: MAINNET.usd, lamports: 0, sp });
     console.log(`[mainnet] ${pre(T)} BELI ${label(mint)} $${MAINNET.usd} (${needSol.toFixed(4)} SOL)…`);
     // a second order after a slippage failure only while he still holds and his buy is under 45 s old
@@ -1208,7 +1256,7 @@ async function live(minutes: number) {
       const px = landedPrice(r), sup = await supplyOf(mint), mc = px && sup ? px * sp * sup : null, paperPx = T.state.get(mint)?.paper?.buyPx;
       mBook.update(key, (p) => { p.state = "open"; p.buySig = r.sig; p.lamports = r.lamports; if (px) p.entryPx = px; if (mc) p.entryMc = mc; });
       live.set(key, { key, mint, name: names.get(mint) ?? "", entryT: Date.now(), entryPx: px, entryMc: mc, supply: sup, closedAt: null, src: "", pts: [] });
-      const entryTxt = px ? `📍 Entry: <b>${tgPx(mint, px, sp)}</b>${paperPx ? ` · paper ${pctSigned((px / paperPx - 1) * 100)}` : ""}` : "📍 Entry: harga tidak terbaca";
+      const entryTxt = px ? `📍 Entry: <b>${tgPx(mint, px, sp)}</b>${paperPx ? ` · devnet ${pctSigned((px / paperPx - 1) * 100)}` : ""}` : "📍 Entry: harga tidak terbaca";
       mainWrite({ ...mainBase(T.label, mint, key), action: "BUY", status: "ok", sig: r.sig, sol: r.lamports / 1e9, tokensRaw: r.tokensRaw, route: r.route, solUsd: sp });
       say(`[mainnet] ${pre(T)} BELI OK ${label(mint)}: ${(-r.lamports / 1e9).toFixed(4)} SOL keluar (termasuk biaya) · entry ${px ? fmtPx(mint, px, sp) : "?"} · ${r.route} · ${r.sig}`,
         `${tgHead("💰", T.label, "MAINNET BELI ✅")}\n${tgTok(mint)}\n${entryTxt}\n💸 Keluar <b>${(-r.lamports / 1e9).toFixed(4)} SOL</b> (≈ $${((-r.lamports / 1e9) * sp).toFixed(2)}, termasuk biaya & sewa akun)\n🛣 ${esc(r.route)}${txLink(r.sig)}\n🪜 Ikut cicil: dia jual X% → kita jual X% dari sisa (dijumlah sampai ${Math.round(MAINNET.cicilMin * 100)}%) · dia jual ≥ 90% atau waktu habis → jual semua\n<i>/sell nama_token → jual sisanya · /perpanjang 5 → tahan 5 menit lebih lama</i>`);
@@ -1217,12 +1265,12 @@ async function live(minutes: number) {
       mainWanted.delete(key);
       mainWrite({ ...mainBase(T.label, mint, key), action: "BUY", status: "fail", why: r.why, sig: r.sig, sol: r.lamports / 1e9, solUsd: sp, pnlUsd: pnl, dayPnlUsd: mBook.data.pnlUsd });
       say(`[mainnet] ${pre(T)} BELI GAGAL ${label(mint)}: ${r.why}`, `${tgHead("💰", T.label, "MAINNET BELI GAGAL")}\n${tgTokShort(mint)}\n❕ ${esc(r.why)}${pnl ? `\n💸 Biaya tx ${usdSigned(pnl)}` : "\nTidak ada uang keluar"}${txLink(r.sig)}`);
-      mainGoalCheck(); if (hit) mainLimitHit();
+      mainGoalCheck(); if (hit) mainLimitHit(); else sleepStop();
       return;
     } else {
       mBook.update(key, (p) => { p.state = "open"; p.buySig = r.sig; });
       mainWrite({ ...mainBase(T.label, mint, key), action: "BUY", status: "unknown", why: r.why, sig: r.sig, solUsd: sp });
-      say(`[mainnet] ${pre(T)} BELI BELUM JELAS ${label(mint)}: ${r.why} · ${r.sig}`, `${tgHead("💰", T.label, "MAINNET BELI BELUM JELAS")}\n${tgTokShort(mint)}\n❕ ${esc(r.why)}${txLink(r.sig)}\nDianggap mungkin terbeli: saat posisi paper dijual, isi dompet dicek dan dijual kalau ada.`);
+      say(`[mainnet] ${pre(T)} BELI BELUM JELAS ${label(mint)}: ${r.why} · ${r.sig}`, `${tgHead("💰", T.label, "MAINNET BELI BELUM JELAS")}\n${tgTokShort(mint)}\n❕ ${esc(r.why)}${txLink(r.sig)}\nDianggap mungkin terbeli: saat posisi devnet dijual, isi dompet dicek dan dijual kalau ada.`);
     }
     if ((mBook.get(key)?.keep ?? 1) < 1) void mainQueue(key, () => mainPartNow(T.label, mint, key, "caller jual (saat beli berjalan)"));
     const w = mainWanted.get(key);
@@ -1279,7 +1327,7 @@ async function live(minutes: number) {
     if (why.startsWith("rencana") && mainHeld(key)) {
       const until = mBook.get(key)!.extUntil!;
       say(`[mainnet] ${pre(T)} ${label(mint)} DITAHAN (perpanjangan) sampai ${clock(until)} ${TZ_LBL}`,
-        `${tgHead("⏳", T.label, "MAINNET DITAHAN")}\n${tgTokShort(mint)}\nPaper dijual sesuai rencana; uang asli ditahan sampai jam <b>${clock(until)}</b> ${TZ_LBL}.\n🏃 Kalau target jual (berapa pun), uang asli ikut dijual semua.\n<i>/sell nama_token → jual sekarang</i>`);
+        `${tgHead("⏳", T.label, "MAINNET DITAHAN")}\n${tgTokShort(mint)}\nDevnet dijual sesuai rencana; uang asli ditahan sampai jam <b>${clock(until)}</b> ${TZ_LBL}.\n🏃 Kalau target jual (berapa pun), uang asli ikut dijual semua.\n<i>/sell nama_token → jual sekarang</i>`);
     } else void mainSell(T.label, mint, key, why);
   };
   const mainSellNow = async (lbl: string, mint: string, key: string, why: string, attempt = 1): Promise<void> => {
@@ -1301,12 +1349,12 @@ async function live(minutes: number) {
           [`${pnl > 0 ? "✅" : "🔻"} <b>[${esc(lbl)}] · MAINNET JUAL · ${pnl > 0 ? "UNTUNG" : "RUGI"}</b>`, tgTok(mint), whyTxt(why),
             `💵 Masuk <b>${((s.lamports + back) / 1e9).toFixed(4)} SOL</b>${back > 0 ? " (termasuk sewa akun yang kembali)" : ""}${s.tries > 1 ? ` · ${s.tries}x coba` : ""}`,
             `📊 PnL uang asli: <b>${usdSigned(pnl)}</b> (${pctSigned((pnl / p.usd) * 100)} dari $${p.usd})${p.parts ? ` · total dari ${p.parts + 1}x jual` : ""}${txLink(s.sig)}`, `📅 ${esc(mainDay())}`, mainGoalLine()].join("\n"));
-        mainGoalCheck(); if (hit) mainLimitHit();
+        mainGoalCheck(); if (hit) mainLimitHit(); else sleepStop();
       } else if (s.status === "empty") {
         const pnl = p.lamports ? (p.lamports / 1e9) * sp : null, hit = mBook.close(key, pnl);
         mainWrite({ ...mainBase(lbl, mint, key), action: "SELL", status: "empty", why, solUsd: sp, pnlUsd: pnl, dayPnlUsd: mBook.data.pnlUsd });
         say(`[mainnet] [${lbl}] ${label(mint)}: tidak ada token di dompet`, `⚠️ <b>[${esc(lbl)}] · MAINNET</b>\n${tgTokShort(mint)}\nTidak ada token ini di dompet (beli tidak masuk, atau sudah terjual)${pnl !== null ? ` · dicatat ${usdSigned(pnl)}` : ""}\n📅 ${esc(mainDay())}`);
-        mainGoalCheck(); if (hit) mainLimitHit();
+        mainGoalCheck(); if (hit) mainLimitHit(); else sleepStop();
       } else {
         mBook.update(key, (x) => { x.state = "open"; x.lamports += s.lamports; });
         mainWrite({ ...mainBase(lbl, mint, key), action: "SELL", status: "fail", why: s.why, sol: s.lamports / 1e9, solUsd: sp });
@@ -1435,7 +1483,7 @@ async function live(minutes: number) {
     if (st.sellTimer && (!st.cicil || st.cicil.done)) clearTimeout(st.sellTimer); // the planned sell still closes the cicil variant
     const p = await priceOrLast(mint, 20_000); // never wait forever: the position must always be closed and recorded
     const sp = (await withTimeout(solUsd(), 6000)) ?? sp0;
-    if (!p) { say(`${pre(T)} PAPER SELL ${label(mint)} gagal: harga tidak tersedia`, `${tgHead("⚠️", T.label, "PAPER SELL GAGAL")}\n${tgTokShort(mint)}\nHarga tidak tersedia`); return; }
+    if (!p) { say(`${pre(T)} DEVNET SELL ${label(mint)} gagal: harga tidak tersedia`, `${tgHead("⚠️", T.label, "DEVNET SELL GAGAL")}\n${tgTokShort(mint)}\nHarga tidak tersedia`); return; }
     const hs = freshHint(mint, p.price);
     if (hs !== null && hs < p.price) { p.price = hs; p.src += "+event"; }
     const solOut = st.paper.tokens * p.price * (1 - FEE - SLIP);
@@ -1457,9 +1505,9 @@ async function live(minutes: number) {
     const chg = ((p.price / st.paper.buyPx - 1) * 100).toFixed(1);
     const entry = fmtPx(mint, st.paper.buyPx, st.paper.buySp), exit = fmtPx(mint, p.price, sp);
     say(
-      `${pre(T)} PAPER SELL ${label(mint)} (${why}) entry ${entry} → out ${exit} [${p.src}] · ${chg}% · PnL ${(net * sp).toFixed(2)} USD · target ${T.realized.toFixed(2)} USD (${T.wins}/${T.n}) · total ${realized.toFixed(2)} USD (${wins}/${n} menang) || ${rr.text}${dr ? ` || ${dr.text}` : ""}`,
+      `${pre(T)} DEVNET SELL ${label(mint)} (${why}) entry ${entry} → out ${exit} [${p.src}] · ${chg}% · PnL ${(net * sp).toFixed(2)} USD · target ${T.realized.toFixed(2)} USD (${T.wins}/${T.n}) · total ${realized.toFixed(2)} USD (${wins}/${n} menang) || ${rr.text}${dr ? ` || ${dr.text}` : ""}`,
       [
-        tgHead(net > 0 ? "✅" : "🔻", T.label, `PAPER SELL · ${net > 0 ? "UNTUNG" : "RUGI"}`),
+        tgHead(net > 0 ? "✅" : "🔻", T.label, `DEVNET SELL · ${net > 0 ? "UNTUNG" : "RUGI"}`),
         tgTok(mint),
         whyTxt(why),
         "",
@@ -1496,8 +1544,8 @@ async function live(minutes: number) {
         s.sellAt = Date.now() + sec * 1000;
         s.extWhy = `rencana +${mnt} mnt (holder ${cond})`;
         persist();
-        say(`${pre(T)} PAPER HOLD${only} ${label(mint)}: ${h} holder (${cond}) → jual ditunda ${mnt} mnt (jam ${clock(s.sellAt)} ${TZ_LBL})`,
-          `${tgHead("⏳", T.label, `PAPER HOLD${only}`)}\n${tgTokShort(mint)}\n👥 <b>${h}</b> holder (${esc(cond)}) → jual ditunda <b>${mnt} menit</b>\n🕐 Masuk ${s.entryMs ? clock(s.entryMs) : "?"} · ⏰ jual otomatis jam <b>${clock(s.sellAt)}</b> ${TZ_LBL}\n🏃 Selama perpanjangan: caller jual berapa pun → kita ikut jual semua`);
+        say(`${pre(T)} DEVNET HOLD${only} ${label(mint)}: ${h} holder (${cond}) → jual ditunda ${mnt} mnt (jam ${clock(s.sellAt)} ${TZ_LBL})`,
+          `${tgHead("⏳", T.label, `DEVNET HOLD${only}`)}\n${tgTokShort(mint)}\n👥 <b>${h}</b> holder (${esc(cond)}) → jual ditunda <b>${mnt} menit</b>\n🕐 Masuk ${s.entryMs ? clock(s.entryMs) : "?"} · ⏰ jual otomatis jam <b>${clock(s.sellAt)}</b> ${TZ_LBL}\n🏃 Selama perpanjangan: caller jual berapa pun → kita ikut jual semua`);
         s.sellTimer = setTimeout(() => void planned(T, mint, s), sec * 1000);
         return;
       }
@@ -1508,7 +1556,8 @@ async function live(minutes: number) {
   /** First buy of a token by target T: filter, announce, schedule the paper buy and the planned sell. */
   const startNew = (T: Target, t0: Trade, lagTxt: string, prev?: Live): Live => {
     let t = t0;
-    const st: Live = { buySig: t.sig, applied: new Set(), pos: prev?.pos ?? 0, peak: Math.max(0, prev?.pos ?? 0), firstBuy: t.t, ourEntry: null, peakSinceEntry: 0, paper: null, sellTimer: null, closed: false, holdRecorded: false, extended: false, lastBuy: t.t };
+    const key = tradeKey(t.sig, t.mint, targets.flatMap((x) => [...x.state].map(([mint, s]) => ({ mint, key: s.buySig }))));
+    const st: Live = { buySig: key, applied: new Set(), pos: prev?.pos ?? 0, peak: Math.max(0, prev?.pos ?? 0), firstBuy: t.t, ourEntry: null, peakSinceEntry: 0, paper: null, sellTimer: null, closed: false, holdRecorded: false, extended: false, lastBuy: t.t };
     const prevBuy = prev ? prev.lastBuy ?? prev.firstBuy : null, info: { note?: string } = {};
     const lateS = Date.now() / 1000 - t.t;
     const lateSkip = (T.soldAt.get(t.mint) ?? 0) >= t.t ? "dia sudah jual token ini sebelum belinya terbaca"
@@ -1516,9 +1565,9 @@ async function live(minutes: number) {
     T.state.set(t.mint, st);
     const pl = plan(T.history);
     const msg = pl.status === "trade" && HOLD_LABELS.has(T.label)
-      ? `beli paper +${DELAY}s, tahan sampai caller jual (paling lama ${HOLD_MAX_MIN} mnt)`
+      ? `beli devnet +${DELAY}s, tahan sampai caller jual (paling lama ${HOLD_MAX_MIN} mnt)`
       : pl.status === "trade"
-      ? `beli paper +${DELAY}s, jual paper +${Math.round(pl.sellOffset)}s ${EXIT_AT > 0 ? "atau segera saat caller jual" : `(prediksi caller keluar ${fmtDur(pl.predicted)})`}`
+      ? `beli devnet +${DELAY}s, jual devnet +${Math.round(pl.sellOffset)}s ${EXIT_AT > 0 ? "atau segera saat caller jual" : `(prediksi caller keluar ${fmtDur(pl.predicted)})`}`
       : pl.status === "skip" ? `SKIP: prediksi keluar ${fmtDur(pl.predicted)} → jual +${Math.round(pl.sellOffset)}s tidak sempat` : `belajar (${T.history.length}/${MIN_HISTORY})`;
     const tm = t.mint, at = hhmmss(t.t);
     let sol0 = Math.abs(t.stable) >= 0.01 ? `${(-t.stable).toFixed(2)} USDC/USDT` : `${(-t.sol).toFixed(3)} SOL`;
@@ -1570,21 +1619,21 @@ async function live(minutes: number) {
           tgTok(tm),
           paidHtml,
           ...(lagTxt.trim() ? [`⚡ Terdeteksi ${esc(lagTxt.trim().replace(/^\(|\)$/g, ""))}`] : []),
-          `📋 Beli paper ${DELAY > 0 ? `+${DELAY} dtk` : "sekarang"} → ${EXIT_AT > 0 ? `jual otomatis ${Math.round(pl.sellOffset / 60)} mnt atau saat caller jual` : `jual +${Math.round(pl.sellOffset)} dtk`}`,
+          `📋 Beli devnet ${DELAY > 0 ? `+${DELAY} dtk` : "sekarang"} → ${EXIT_AT > 0 ? `jual otomatis ${Math.round(pl.sellOffset / 60)} mnt atau saat caller jual` : `jual +${Math.round(pl.sellOffset)} dtk`}`,
           tgLinks(tm),
         ].join("\n"));
       const s = st, mint = tm;
       setTimeout(async () => {
         const gone = () => s.closed || (s.peak > 0 && s.pos <= s.peak * 0.01);
-        const cancelHtml = () => `${tgHead("⛔", T.label, "PAPER BUY BATAL")}\n${tgTokShort(mint)}\nCaller sudah jual sebelum kita beli`;
-        if (gone()) { say(`${pre(T)} PAPER BUY ${label(mint)} dibatalkan: caller sudah jual sebelum kita beli`, cancelHtml()); return; }
+        const cancelHtml = () => `${tgHead("⛔", T.label, "DEVNET BUY BATAL")}\n${tgTokShort(mint)}\nCaller sudah jual sebelum kita beli`;
+        if (gone()) { say(`${pre(T)} DEVNET BUY ${label(mint)} dibatalkan: caller sudah jual sebelum kita beli`, cancelHtml()); return; }
         const p = await withTimeout(latestPrice(mint), 20_000);
         const sp = (await withTimeout(solUsd(), 6000)) ?? sp0;
-        if (!p) { say(`${pre(T)} PAPER BUY ${label(mint)} gagal: harga tidak tersedia`, `${tgHead("⚠️", T.label, "PAPER BUY GAGAL")}\n${tgTokShort(mint)}\nHarga tidak tersedia`); return; }
+        if (!p) { say(`${pre(T)} DEVNET BUY ${label(mint)} gagal: harga tidak tersedia`, `${tgHead("⚠️", T.label, "DEVNET BUY GAGAL")}\n${tgTokShort(mint)}\nHarga tidak tersedia`); return; }
         const hb = freshHint(mint, p.price);
         if (hb !== null && hb > p.price) { p.price = hb; p.src += "+event"; }
-        if (gone()) { say(`${pre(T)} PAPER BUY ${label(mint)} dibatalkan: caller sudah jual sebelum kita beli`, cancelHtml()); return; }
-        if (control.stopped) { say(`${pre(T)} PAPER BUY ${label(mint)} dibatalkan: trader dihentikan`, `${tgHead("⛔", T.label, "PAPER BUY BATAL")}\n${tgTokShort(mint)}\nTrader dihentikan`); return; }
+        if (gone()) { say(`${pre(T)} DEVNET BUY ${label(mint)} dibatalkan: caller sudah jual sebelum kita beli`, cancelHtml()); return; }
+        if (control.stopped) { say(`${pre(T)} DEVNET BUY ${label(mint)} dibatalkan: trader dihentikan`, `${tgHead("⛔", T.label, "DEVNET BUY BATAL")}\n${tgTokShort(mint)}\nTrader dihentikan`); return; }
         const solIn = USD / sp;
         s.paper = { tokens: (solIn * (1 - FEE - SLIP)) / p.price, solIn, buyPx: p.price, buySp: sp };
         dryBuy(T, mint, s.buySig ?? "", solIn, sp, p.price);
@@ -1613,9 +1662,9 @@ async function live(minutes: number) {
           ? `🧪 Realistis: entry ${tgPx(mint, rb.px, sp)} (${pctSigned((rb.px / p.price - 1) * 100)} vs ideal, masuk ${rb.latS.toFixed(1)} dtk)`
           : `🧪 Realistis: beli <b>GAGAL</b> (${esc(rb.why)})`;
         console.log(`${pre(T)} realistis beli ${label(mint)}: ${rb.ok ? `entry ${rb.px.toExponential(3)} (+${rb.latS.toFixed(1)}s)` : `GAGAL ${rb.why}`}`);
-        say(`${pre(T)} PAPER BUY  ${label(mint)} $${USD} (${solIn.toFixed(4)} SOL) entry ${fmtPx(mint, p.price, sp)} [${p.src}] · ${hTxt} · jual terencana dalam ${Math.round(sellIn / 1000)} dtk`,
+        say(`${pre(T)} DEVNET BUY  ${label(mint)} $${USD} (${solIn.toFixed(4)} SOL) entry ${fmtPx(mint, p.price, sp)} [${p.src}] · ${hTxt} · jual terencana dalam ${Math.round(sellIn / 1000)} dtk`,
           [
-            tgHead("🛒", T.label, "PAPER BUY"),
+            tgHead("🛒", T.label, "DEVNET BUY"),
             tgTok(mint),
             `💰 Modal: <b>$${USD}</b> (${solIn.toFixed(4)} SOL)`,
             `📍 Entry: ${tgPx(mint, p.price, sp)}`,
@@ -1715,9 +1764,9 @@ async function live(minutes: number) {
     if (!p.buySig) return;
     const sigs = await (T.noisy
       ? okTxs(T.w, { pages: 5, since: p.firstBuy }).then((l) => l.map(({ sig, tx }) => ({ signature: sig, err: null, blockTime: tx.blockTime ?? null })))
-      : provider.getSignatures(T.w, { until: p.buySig, limit: 1000 })).catch(() => null);
+      : provider.getSignatures(T.w, { until: keySignature(p.buySig), limit: 1000 })).catch(() => null);
     if (!sigs) console.log(`${pre(T)} [peringatan] riwayat selama trader mati tidak terbaca untuk ${label(p.mint)}`);
-    const todo = [p.buySig, ...(sigs ?? []).filter((x) => !x.err && (x.blockTime ?? Infinity) >= p.firstBuy).map((x) => x.signature).reverse()];
+    const todo = [keySignature(p.buySig), ...(sigs ?? []).filter((x) => !x.err && (x.blockTime ?? Infinity) >= p.firstBuy).map((x) => x.signature).reverse()];
     for (const sig of todo) if (!st.applied.has(sig)) await handle(T, sig);
   };
   // Both streams prove that data arrives and replace themselves when it does not (see log-stream.ts). While one is down the
@@ -1848,6 +1897,23 @@ async function live(minutes: number) {
     console.log(`[peringatan] antrean RPC menumpuk: ${q} request menunggu (deteksi & harga bisa telat) · laju ${provider.currentRps.toFixed(1)}/dtk · 429: +${c429 - prev429}${mins ? ` · ${mins.toFixed(1)} mnt terakhir` : ""}: ${d.map(([k, v]) => `${k} ${v}`).join(", ") || "-"}`);
     prevUse = { ...rpcUse }; prev429 = c429;
   }, 10_000);
+  const quotaId = process.env.HELIUS_PROJECT_ID?.trim();
+  let quotaErrAt = 0;
+  const quotaRead = async () => {
+    if (!quotaId) return;
+    try {
+      const first = !quota.usage, ev = quota.read(await fetchUsage(process.env.SOLANA_RPC_URL ?? "", quotaId));
+      if (first) console.log(`[kuota] Helius: ${quotaTxt()} · peringatan mulai ${quota.warnPct}%`);
+      if (ev === "warn") quotaWarn();
+      if (ev === "recovered") quotaBack();
+      quotaStop();
+    } catch (e) { if (Date.now() - quotaErrAt > 3_600_000) { quotaErrAt = Date.now(); console.log(`[peringatan] kuota Helius tidak terbaca: ${(e as Error).message}`); } }
+  };
+  const quotaBack = () => say("[info] kuota Helius tersedia lagi", "✅ <b>Kuota Helius tersedia lagi.</b>\nMainnet tidak menyala sendiri: kirim /mainnetlanjut kalau mau.");
+  if (!quotaId) console.log("[kuota] HELIUS_PROJECT_ID belum diisi: peringatan sebelum habis tidak aktif (kuota habis tetap terdeteksi)");
+  void quotaRead();
+  const quotaTimer = setInterval(() => void quotaRead(), 600_000);
+  const quotaTick = setInterval(() => { if (quota.tick()) quotaBack(); quotaStop(); sleepStop(); }, 5_000);
   // Daily tier ranking: right after each local midnight, for the day that just ended.
   let rankTimer: NodeJS.Timeout | null = null;
   const scheduleRank = () => {
@@ -1896,7 +1962,7 @@ async function live(minutes: number) {
         void paperSell(p.T, p.mint, MANUAL_WHY);
         void cicilSell(p.T, p.mint, 1, null, MANUAL_WHY);
       }
-      return `🖐 Menjual ${tgLabel(mints[0]!)} sekarang (ideal, realistis & cicil)… hasilnya menyusul di pesan PAPER SELL.`;
+      return `🖐 Menjual ${tgLabel(mints[0]!)} sekarang (ideal, realistis & cicil)… hasilnya menyusul di pesan DEVNET SELL.`;
     });
     const sellEverything = (why: string) => { const open = openPositions(); for (const p of open) sellAll(p.T, p.mint, why); return open.length; };
     const setStopped = (stopped: boolean) => { control.stopped = stopped; control.since = new Date().toISOString(); saveControl(CONTROL_FILE, control); console.log(`[kendali] ${stopped ? "DIHENTIKAN: tidak beli token baru" : "DILANJUTKAN"}`); };
@@ -1907,22 +1973,43 @@ async function live(minutes: number) {
     });
     tg.command("darurat", async () => {
       setStopped(true);
-      if (mBook) mBook.enabled = false;
+      if (mBook) mBook.off();
       const k = sellEverything(EMERGENCY_WHY);
       for (const p of [...(mBook?.data.positions ?? [])]) void mainSell(p.label, p.mint, p.key, EMERGENCY_WHY).catch((e) => console.log(`[mainnet] ${(e as Error).message}`)); // also those held by /perpanjang
       return `🚨 <b>BERHENTI DARURAT</b>\n⛔ Tidak beli token baru.\n${k ? `🖐 Menjual semua ${k} posisi sekarang… hasilnya menyusul.` : "📭 Tidak ada posisi terbuka."}\n\n/lanjut → mulai beli lagi`;
     });
-    tg.command("mainnetlanjut", async () => {
+    /** Switches real buying on: normal (/mainnetlanjut), or with its own loss limit (/modetidur). */
+    const mainOn = async (sleepUsd: number | null) => {
       if (!main || !mBook) return `💰 Mainnet tidak tersedia: ${esc(mainErr)}.`;
-      if (control.stopped) return "⛔ Trader sedang dihentikan. Ketik /lanjut dulu, baru /mainnetlanjut.";
+      if (control.stopped) return `⛔ Trader sedang dihentikan. Ketik /lanjut dulu, baru ${sleepUsd === null ? "/mainnetlanjut" : "/modetidur"}.`;
+      if (quota.blocked) return `⛔ Mainnet tetap mati: kuota Helius ${quota.exhausted ? "habis" : esc(quotaTxt())}. Isi kuota atau ganti key dulu.`;
       if (mBook.limitHit) return `⛔ Batas rugi harian sudah tercapai (${esc(mainDay())}). Bisa dinyalakan lagi besok.`;
       const [bal, sp] = await Promise.all([main.balanceSol().catch(() => null), solUsd().catch(() => sp0)]);
-      mBook.enabled = true;
-      console.log("[mainnet] DINYALAKAN lewat Telegram");
+      if (sleepUsd === null) mBook.on(); else mBook.startSleep(sleepUsd);
+      console.log(`[mainnet] DINYALAKAN lewat Telegram${sleepUsd === null ? "" : ` · mode tidur, batas rugi $${sleepUsd}`}`);
       const no = mBook.refuse(bal, MAINNET.usd / sp);
-      return [`🟢 <b>MAINNET MENYALA</b> · uang asli`, `👛 <code>${main.address}</code>`, `💰 Saldo: ${bal === null ? "tidak terbaca" : `${bal.toFixed(4)} SOL (≈ $${(bal * sp).toFixed(2)})`}`,
-        `🎯 Hanya ${[...MAINNET.labels].map(esc).join(", ")} · $${MAINNET.usd}/trade · maksimal ${MAINNET.maxOpen} posisi`, "🪜 Jual ikut cicil target · /sell nama_token → jual sisanya", `📅 ${esc(mainDay())}`, mainGoalLine(), ...(no ? [`⚠️ ${esc(no)}`] : []),
+      const left = Math.max(0, MAINNET.dailyLossUsd + mBook.data.pnlUsd);
+      return [sleepUsd === null ? "🟢 <b>MAINNET MENYALA</b> · uang asli" : `😴 <b>MODE TIDUR MENYALA</b> · uang asli\n🛑 Batas rugi bersih: <b>−$${sleepUsd}</b> (mulai dari $0 sekarang, untung mengurangi rugi)\n⏳ Batas tercapai → tunggu posisi kosong → mainnet mati sampai kamu nyalakan lagi\n⚠️ Trade terakhir bisa membuat rugi sedikit melewati batas${left < sleepUsd ? `\n📅 Batas rugi harian tetap berlaku dan lebih dulu tercapai: sisa hari ini $${left.toFixed(2)}` : ""}`, `👛 <code>${main.address}</code>`, `💰 Saldo: ${bal === null ? "tidak terbaca" : `${bal.toFixed(4)} SOL (≈ $${(bal * sp).toFixed(2)})`}`,
+        `🎯 Hanya ${[...MAINNET.labels].map(esc).join(", ")} · $${MAINNET.usd}/trade · maksimal ${mBook.maxOpen} posisi`, "🪜 Jual ikut cicil target · /sell nama_token → jual sisanya", `📅 ${esc(mainDay())}`, mainGoalLine(), ...(no ? [`⚠️ ${esc(no)}`] : []),
         "Mati lagi otomatis kalau bot restart. /mainnetstop untuk mematikan."].join("\n");
+    };
+    tg.command("mainnetlanjut", () => mainOn(null));
+    /** Ends sleep mode and real buying with it: going on without the limit the user set must be their own choice. */
+    const sleepOff = () => {
+      if (!mBook) return `💰 Mainnet tidak tersedia: ${esc(mainErr)}.`;
+      const s = mBook.data.sleep;
+      if (!s) return `😴 Mode tidur memang tidak aktif. Mainnet ${mBook.enabled ? "tetap 🟢 menyala (mode biasa). /mainnetstop untuk mematikan" : "⛔ mati"}.`;
+      mBook.off();
+      console.log("[mainnet] DIMATIKAN lewat Telegram: mode tidur dimatikan");
+      const k = mBook.data.positions.length;
+      return `⛔ <b>MODE TIDUR DIMATIKAN</b>: mainnet mati, tidak beli dengan uang asli.\n📊 Selama mode tidur: ${usdSigned(s.pnlUsd)} dari ${s.trades} trade (batas −$${s.limitUsd})\n${k ? `📂 ${k} posisi uang asli tetap dijual sesuai aturan (/sell untuk jual sekarang).` : "📭 Tidak ada posisi uang asli."}\n/mainnetlanjut → nyalakan mode biasa`;
+    };
+    tg.command("modetidurmati", async () => sleepOff());
+    tg.command("modetidur", async (args) => {
+      if (/^(mati|off|stop)$/i.test(args[0] ?? "")) return sleepOff();
+      const usd = parseLossUsd(args.join(" "));
+      if (usd !== null) return mainOn(usd);
+      return `😴 Pakai: <code>/modetidur 4</code> → nyalakan uang asli dengan batas rugi bersih $4 (minimal $0.1).\nBatas tercapai → tunggu posisi kosong → mainnet mati sampai kamu nyalakan lagi.\n${mBook?.data.sleep ? `🟢 Sedang aktif${esc(sleepTxt())}\n/modetidurmati → matikan` : "⛔ Mode tidur sedang tidak aktif."}`;
     });
     tg.command("perpanjang", async (args) => {
       if (!main || !mBook) return `💰 Mainnet tidak tersedia: ${esc(mainErr)}.`;
@@ -1943,7 +2030,7 @@ async function live(minutes: number) {
         const { until, capped } = extendUntil(p, st?.sellAt ?? null, min, Date.now());
         mBook.update(p.key, (x) => { x.extUntil = until; });
         console.log(`[mainnet] [${p.label}] ${label(p.mint)} DIPERPANJANG ${min} mnt lewat Telegram → ${clock(until)} ${TZ_LBL}`);
-        return `⏳ <b>MAINNET DIPERPANJANG ${min} MENIT</b>\n${tok}\n⏰ Jual otomatis uang asli jam <b>${clock(until)}</b> ${TZ_LBL}${capped ? " (batas paling lama 2 jam sejak beli)" : ""}\n🏃 Kalau target jual (berapa pun jumlahnya), uang asli tetap ikut dijual semua.\n📋 Paper tidak berubah.\n<i>/sell nama_token → jual sekarang</i>`;
+        return `⏳ <b>MAINNET DIPERPANJANG ${min} MENIT</b>\n${tok}\n⏰ Jual otomatis uang asli jam <b>${clock(until)}</b> ${TZ_LBL}${capped ? " (batas paling lama 2 jam sejak beli)" : ""}\n🏃 Kalau target jual (berapa pun jumlahnya), uang asli tetap ikut dijual semua.\n📋 Devnet tidak berubah.\n<i>/sell nama_token → jual sekarang</i>`;
       }).join("\n\n");
     });
     tg.command("mainnettarget", async (args) => {
@@ -1961,7 +2048,7 @@ async function live(minutes: number) {
     });
     tg.command("mainnetstop", async () => {
       if (!mBook) return `💰 Mainnet tidak tersedia: ${esc(mainErr)}.`;
-      mBook.enabled = false;
+      mBook.off();
       console.log("[mainnet] DIMATIKAN lewat Telegram");
       const k = mBook.data.positions.length;
       return `⛔ <b>MAINNET MATI</b>: tidak beli dengan uang asli.\n${k ? `📂 ${k} posisi uang asli tetap dijual sesuai aturan (/sell untuk jual sekarang).` : "📭 Tidak ada posisi uang asli."}\n📅 ${esc(mainDay())}`;
@@ -1985,17 +2072,18 @@ async function live(minutes: number) {
         `🎯 Target siap: ${f.length - wait.length}/${f.length}${wait.length ? ` · masih belajar: ${wait.map((T) => esc(T.label)).join(", ")}` : ` (${f.map((T) => esc(T.label)).join(", ")})`}`,
         `📂 Posisi terbuka: ${openPositions().length}`,
         mBook ? `💰 Mainnet: ${mBook.enabled ? "🟢 menyala" : "⛔ mati"} · ${esc(mainDay())}${mBook.data.positions.length ? ` · ${mBook.data.positions.length} posisi uang asli` : ""}` : `💰 Mainnet: tidak tersedia (${esc(mainErr)})`,
+        `⛽ Kuota Helius: ${quota.exhausted ? "🚨 habis" : quotaId ? esc(quotaTxt()) : "HELIUS_PROJECT_ID belum diisi"}`,
         ...streams.map(([name, x]) => `🔌 ${name}: ${x.live ? `✅ data masuk${x.lastDataAt ? ` (terakhir ${fmtDur((Date.now() - x.lastDataAt) / 1000)} lalu)` : ""}` : `⚠️ terputus ${fmtDur(x.downMs / 1000)} (${esc(x.reason)})`}${x.drops ? ` · ${x.drops}x sambung ulang` : ""}`),
         `⏱ Menyala sejak ${clock(startedMs)} ${TZ_LBL} (${fmtDur((Date.now() - startedMs) / 1000)})`,
       ].join("\n");
     });
     tg.command("posisi", async () => {
       const open = openPositions();
-      return open.length ? `📂 <b>Posisi paper terbuka (${open.length})</b>\n${open.map(posLine).join("\n")}` : "📭 Tidak ada posisi paper yang terbuka.";
+      return open.length ? `📂 <b>Posisi devnet terbuka (${open.length})</b>\n${open.map(posLine).join("\n")}` : "📭 Tidak ada posisi devnet yang terbuka.";
     });
     tg.command("kering", async () => {
       const rows = dryRows(), buys = rows.filter((r) => r["action"] === "BUY"), sells = rows.filter((r) => r["action"] === "SELL");
-      if (!rows.length) return dry ? "🧾 Belum ada uji kering. Hasilnya muncul setelah pembelian paper berikutnya." : "🧾 Uji kering dimatikan.";
+      if (!rows.length) return dry ? "🧾 Belum ada uji kering. Hasilnya muncul setelah pembelian devnet berikutnya." : "🧾 Uji kering dimatikan.";
       const is = (l: DryRow[], s: string) => l.filter((r) => r["status"] === s);
       const done = sells.filter((r) => r["pnlUsd"] !== ""), pnl = done.reduce((a, r) => a + Number(r["pnlUsd"]), 0), wins = done.filter((r) => Number(r["pnlUsd"]) > 0).length;
       const tested = buys.filter((r) => r["status"] !== "untested").length, un = is(sells, "untested").length;
@@ -2024,7 +2112,7 @@ async function live(minutes: number) {
           "", `🚫 <b>Ditolak: ${f.counts.ditolak} trade</b>`, ...group(f.rejected, false),
           ...(f.counts["tidak teruji"] ? ["", `❔ ${f.counts["tidak teruji"]} trade tidak teruji (data tidak terbaca), tidak dihitung`] : []),
           "", "<i>Nilai setelah 30-50 trade lolos.</i>",
-        ] : ["Belum ada trade. Dicatat mulai pembelian paper berikutnya."]),
+        ] : ["Belum ada trade. Dicatat mulai pembelian devnet berikutnya."]),
       ].join("\n");
     });
     tg.command("target", async (args) => {
@@ -2045,7 +2133,7 @@ async function live(minutes: number) {
         `<i>/target reset → simpan yang lama, mulai target baru</i>`,
       ].join("\n");
     });
-    tg.command("help", async () => "🤖 <b>Perintah paper trader</b>\n/sell <i>nama_token</i> → jual paksa posisi itu sekarang\n/posisi → daftar posisi terbuka\n/status → keadaan trader\n/kering → hasil uji kering (order asli, tidak dikirim)\n/saringan → hasil trade yang lolos dan yang ditolak saringan\n/stop → berhenti beli token baru (posisi terbuka tetap dijaga)\n/darurat → berhenti beli dan jual semua sekarang\n/lanjut → mulai beli lagi\n/mainnetlanjut → nyalakan uang asli (hanya " + [...MAINNET.labels].join(", ") + ")\n/mainnetstop → matikan uang asli\n/mainnet → status dompet uang asli\n/perpanjang <i>menit</i> → tahan posisi uang asli lebih lama (target jual → tetap ikut jual)\n/mainnettarget → target uang asli\n/target → progres target untung $" + goal.goalUsd + "\n/help → bantuan ini");
+    tg.command("help", async () => "🤖 <b>Perintah devnet trader</b>\n/sell <i>nama_token</i> → jual paksa posisi itu sekarang\n/posisi → daftar posisi terbuka\n/status → keadaan trader\n/kering → hasil uji kering (order asli, tidak dikirim)\n/saringan → hasil trade yang lolos dan yang ditolak saringan\n/stop → berhenti beli token baru (posisi terbuka tetap dijaga)\n/darurat → berhenti beli dan jual semua sekarang\n/lanjut → mulai beli lagi\n/mainnetlanjut → nyalakan uang asli (hanya " + [...MAINNET.labels].join(", ") + ")\n/modetidur <i>dollar</i> → nyalakan uang asli dengan batas rugi, untuk ditinggal\n/modetidurmati → matikan mode tidur dan uang asli\n/mainnetstop → matikan uang asli\n/mainnet → status dompet uang asli\n/perpanjang <i>menit</i> → tahan posisi uang asli lebih lama (target jual → tetap ikut jual)\n/mainnettarget → target uang asli\n/target → progres target untung $" + goal.goalUsd + "\n/help → bantuan ini");
     void tg.startPolling();
   }
   console.log(`TARGET $${goal.goalUsd} (gabungan, tersimpan di ${GOAL_FILE}, sejak ${goal.since.slice(0, 16)}): ideal ${usdSigned(goal.ideal)} (${goal.n} trade) · realistis ${usdSigned(goal.real)} · cicil ${usdSigned(goal.cicil)}`);
@@ -2060,14 +2148,14 @@ async function live(minutes: number) {
     pollStop = true; if (pollTimer) clearTimeout(pollTimer);
     clearInterval(streamTimer);
     if (rankTimer) clearTimeout(rankTimer);
-    clearInterval(queueTimer);
+    clearInterval(queueTimer); clearInterval(quotaTimer); clearInterval(quotaTick);
     fastStream.stop(); slowStream.stop(); for (const x of watches) x.stop();
     persist();
     const left = openPositions().length;
     if (left) console.log(`${left} posisi terbuka disimpan dan dilanjutkan saat trader menyala lagi`);
     tg?.stop();
     await provider.stop();
-    console.log(`\nRingkasan paper live: ${n} trade selesai, ${wins} menang, PnL ${realized.toFixed(2)} USD`);
+    console.log(`\nRingkasan devnet live: ${n} trade selesai, ${wins} menang, PnL ${realized.toFixed(2)} USD`);
     for (const T of targets) console.log(`  [${T.label}] ${T.n} trade, ${T.wins} menang, PnL ${T.realized.toFixed(2)} USD · realistis ${T.rRealized.toFixed(2)} USD (${T.rWins}/${T.rN}) · log: ${T.file}`);
     console.log(`Realistis semua target: ${rN} trade, ${rWins} menang, PnL ${rRealized.toFixed(2)} USD`);
     console.log(`Cicil proporsional semua target: ${cN} trade, ${cWins} menang, PnL ${cRealized.toFixed(2)} USD`);
@@ -2089,13 +2177,14 @@ async function live(minutes: number) {
   // Mainnet safety net (after the paper positions are back): a real position whose paper position is gone, or that is held
   // longer than MAINNET_MAX_HOLD_MIN, is sold.
   if (mBook) {
-    if (mBook.data.positions.length) say(`[mainnet] ${mBook.data.positions.length} posisi uang asli dari sebelum restart`, `💰 <b>${mBook.data.positions.length} posisi uang asli</b> dari sebelum restart dilanjutkan: dijual bersama posisi paper-nya.\n⛔ Mainnet MATI sampai /mainnetlanjut (beli baru).`);
+    if (mBook.sleepLost) say(`[mainnet] mode tidur berakhir karena bot restart (${usdSigned(mBook.sleepLost.pnlUsd)} dari ${mBook.sleepLost.trades} trade)`, `😴 <b>Mode tidur berakhir karena bot restart.</b>\n📊 ${usdSigned(mBook.sleepLost.pnlUsd)} dari ${mBook.sleepLost.trades} trade\n⛔ Mainnet mati. Kirim /modetidur ${mBook.sleepLost.limitUsd} untuk menyalakan lagi (hitungan mulai dari $0).`);
+    if (mBook.data.positions.length) say(`[mainnet] ${mBook.data.positions.length} posisi uang asli dari sebelum restart`, `💰 <b>${mBook.data.positions.length} posisi uang asli</b> dari sebelum restart dilanjutkan: dijual bersama posisi devnet-nya.\n⛔ Mainnet MATI sampai /mainnetlanjut (beli baru).`);
     void Promise.allSettled(mRestoring).then(() => {
       mainTimer = setInterval(() => {
         const paperOpen = new Set(targets.flatMap((T) => [...T.state.values()].filter((x) => x.paper && (!x.closed || (!!x.cicil && !x.cicil.done))).map((x) => x.buySig ?? "")));
         for (const p of mBook.data.positions) {
           if (p.state !== "open" || (mainHeld(p.key) && !mainSelling.has(p.key))) continue;
-          if (!paperOpen.has(p.key) && Date.now() - p.at > 30_000) void mainSell(p.label, p.mint, p.key, p.extUntil ? "perpanjangan selesai" : "posisi paper sudah tutup");
+          if (!paperOpen.has(p.key) && Date.now() - p.at > 30_000) void mainSell(p.label, p.mint, p.key, p.extUntil ? "perpanjangan selesai" : "posisi devnet sudah tutup");
           else if (Date.now() - p.at > MAINNET.maxHoldMin * 60_000) void mainSell(p.label, p.mint, p.key, `batas waktu ${MAINNET.maxHoldMin} mnt`);
         }
       }, 5_000);

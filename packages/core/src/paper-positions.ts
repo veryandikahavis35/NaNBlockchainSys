@@ -109,3 +109,14 @@ export function loadControl(file: string): Control {
   return { stopped: true, since: null };
 }
 export const saveControl = (file: string, c: Control) => writeJsonAtomic(file, c);
+
+/**
+ * Key of a trade: his buy signature. One transaction can buy two tokens (D4CS, GPRO, 2026-12-24); the second one gets the
+ * mint added, otherwise closing one real position would also remove the other from the book and leave it unsold.
+ */
+export function tradeKey(sig: string, mint: string, taken: Iterable<{ mint: string; key: string | undefined }>): string {
+  for (const t of taken) if (t.key === sig && t.mint !== mint) return `${sig}#${mint}`;
+  return sig;
+}
+/** The transaction signature inside a trade key. */
+export const keySignature = (key: string): string => key.split("#")[0]!;

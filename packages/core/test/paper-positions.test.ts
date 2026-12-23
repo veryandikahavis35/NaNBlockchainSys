@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { isOpen, loadControl, loadPositions, resumeAt, saveControl, savePositions, toSaved, type PositionState } from "../src/index.ts";
+import { isOpen, loadControl, loadPositions, resumeAt, saveControl, savePositions, toSaved, tradeKey, keySignature, MainnetBook, type PositionState } from "../src/index.ts";
 
 const MINT = "6AWUpump11111111111111111111111111111111111";
 const state = (o: Partial<PositionState> = {}): PositionState => ({
@@ -69,5 +69,21 @@ describe("emergency stop switch", () => {
   it("counts an unreadable file as stopped", () => {
     writeFileSync(file, "{");
     expect(loadControl(file).stopped).toBe(true);
+  });
+});
+
+describe("trade key", () => {
+  it("only changes for a second token bought in the same transaction", () => {
+    expect(tradeKey("S1", "A", [])).toBe("S1");
+    expect(tradeKey("S1", "A", [{ mint: "A", key: "S1" }, { mint: "B", key: "S2" }, { mint: "C", key: undefined }])).toBe("S1");
+    expect(tradeKey("S1", "B", [{ mint: "A", key: "S1" }])).toBe("S1#B");
+    expect(keySignature("S1#B")).toBe("S1"); expect(keySignature("S1")).toBe("S1");
+  });
+  it("closing one of two real positions keeps the other in the book", () => {
+    const b = new MainnetBook(file, { usd: 4, dailyLossUsd: 10, maxOpen: 2, reserveSol: 0.02 });
+    const k1 = tradeKey("S1", "A", []), k2 = tradeKey("S1", "B", [{ mint: "A", key: k1 }]);
+    for (const [key, mint] of [[k1, "A"], [k2, "B"]] as const) b.open({ key, label: "D4CS", mint, name: "", state: "open", at: 0, buySig: null, usd: 4, lamports: 0, sp: 60 });
+    b.close(k1, 1);
+    expect(b.data.positions.map((p) => p.mint)).toEqual(["B"]);
   });
 });

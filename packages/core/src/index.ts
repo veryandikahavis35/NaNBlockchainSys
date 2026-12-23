@@ -27,3 +27,4 @@ export * from "./log-stream.ts";
 export * from "./account-watch.ts";
 export * from "./program-logs.ts";
 export * from "./mainnet.ts";
+export * from "./helius-usage.ts";
