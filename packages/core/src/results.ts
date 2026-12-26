@@ -80,6 +80,27 @@ export function walletReports(dir: string, minTrades = 15): WalletReport[] {
   })).sort((a, b) => b.real.pnl - a.real.pnl);
 }
 
+export interface LabeledTrade extends ClosedTrade { label: string }
+
+/** Semua trade tertutup, urut waktu, untuk grafik. Lebih dari `max` per aturan: yang lama dijumlahkan ke `before`. */
+export function tradeHistory(dir: string, max = 5000): { trades: LabeledTrade[]; before: Record<Variant, number> } {
+  const before: Record<Variant, number> = { ideal: 0, real: 0, cicil: 0 }, by: Record<Variant, LabeledTrade[]> = { ideal: [], real: [], cicil: [] };
+  if (!existsSync(dir)) return { trades: [], before };
+  const labels = readTargetLabels(dir);
+  for (const f of readdirSync(dir)) {
+    const m = LIVE_RE.exec(f);
+    if (!m) continue;
+    const tag = `${m[1]}-${m[2]}`, v = (m[3] ?? "ideal") as Variant, label = labels.get(tag) ?? tag;
+    for (const t of readClosed(join(dir, f), v)) if (Number.isFinite(Date.parse(t.time))) by[v].push({ ...t, label });
+  }
+  const trades = (Object.keys(by) as Variant[]).flatMap((v) => {
+    const l = by[v].sort((a, b) => a.time.localeCompare(b.time));
+    before[v] = l.slice(0, Math.max(0, l.length - max)).reduce((a, t) => a + t.pnl, 0);
+    return l.slice(-max);
+  });
+  return { trades: trades.sort((a, b) => a.time.localeCompare(b.time)), before };
+}
+
 export interface RuleReport { rule: string; description: string; result: VariantResult }
 
 /** Aturan jual (ideal / realistis / cicil) dijumlahkan dari semua wallet, dan aturan saringan (lolos vs ditolak). */

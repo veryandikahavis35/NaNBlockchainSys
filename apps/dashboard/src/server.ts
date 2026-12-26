@@ -10,7 +10,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
-import { readJson, readStatus, ruleReports, walletReports, type MainnetBookData, type MainnetPosition } from "@swi/core";
+import { readJson, readStatus, ruleReports, tradeHistory, walletReports, type MainnetBookData, type MainnetPosition, type SavedPosition } from "@swi/core";
 import { LoginLimiter, Sessions, parseCookies, sameSecret } from "./auth.ts";
 import { loginPage, appPage } from "./page.ts";
 
@@ -57,7 +57,15 @@ function overview() {
   const main = readJson<MainnetBookData>(join(dir, "mainnet.json"));
   const goal = readJson<{ goalUsd: number; since: string; ideal: number; n: number; wins: number; real: number; rN: number; cicil: number; cN: number }>(join(dir, "paper-goal.json"));
   const open = (main?.positions ?? []).map((p: MainnetPosition) => ({ label: p.label, name: p.name, state: p.state, usd: p.usd, since: new Date(p.at).toISOString() }));
+  // Read directly, not with loadPositions: that one writes a copy of a damaged file, and nothing is written here.
+  const paper = readJson<{ savedAt: string; positions: SavedPosition[] }>(join(dir, "paper-positions.json"));
+  const positions = (Array.isArray(paper?.positions) ? paper.positions : []).filter((p) => p?.paper).map((p) => ({
+    label: p.label, name: p.name, mint: p.mint, entryMs: p.entryMs, sellAt: p.sellAt, usd: p.paper.solIn * p.paper.buySp, onlyCicil: p.idealPnl !== null,
+    changePct: p.lastPx && p.paper.buyPx > 0 ? (p.lastPx.price / p.paper.buyPx - 1) * 100 : null, priceAt: p.lastPx?.at ?? null,
+  }));
+  const { trades, before } = tradeHistory(dir);
   return {
+    positions, before, trades: trades.map((t) => [Date.parse(t.time), t.label, t.name, t.token, t.variant, t.pnl]),
     now: new Date().toISOString(), minTrades,
     bot: { alive, ageSec: ageMs === null ? null : Math.round(ageMs / 1000), ...(status ? { mode: status.mode, stopped: status.stopped, mainnetEnabled: status.mainnetEnabled, quotaPct: status.quotaPct, quotaExhausted: status.quotaExhausted, targets: status.targets } : {}) },
     goal,
