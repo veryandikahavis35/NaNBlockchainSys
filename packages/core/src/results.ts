@@ -101,6 +101,14 @@ export function tradeHistory(dir: string, max = 5000): { trades: LabeledTrade[];
   return { trades: trades.sort((a, b) => a.time.localeCompare(b.time)), before };
 }
 
+/** Trade UANG ASLI yang sudah selesai (targets/mainnet.csv): setiap baris yang punya hasil akhir, termasuk beli gagal yang tetap kena biaya. */
+export function mainnetTrades(dir: string): { time: string; label: string; name: string; token: string; pnl: number }[] {
+  const [h, ...lines] = safeRead(join(dir, "mainnet.csv")).split("\n"), cols = (h ?? "").trim().split(",");
+  const at = (c: string[], k: string) => c[cols.indexOf(k)]?.trim() ?? "";
+  return lines.map((l) => l.split(",")).filter((c) => at(c, "pnlUsd") !== "" && Number.isFinite(Number(at(c, "pnlUsd"))) && Number.isFinite(Date.parse(at(c, "time"))))
+    .map((c) => ({ time: at(c, "time"), label: at(c, "label"), name: at(c, "name"), token: at(c, "mint"), pnl: Number(at(c, "pnlUsd")) }));
+}
+
 export interface RuleReport { rule: string; description: string; result: VariantResult }
 
 /** Aturan jual (ideal / realistis / cicil) dijumlahkan dari semua wallet, dan aturan saringan (lolos vs ditolak). */

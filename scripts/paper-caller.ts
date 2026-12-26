@@ -2123,6 +2123,8 @@ async function live(minutes: number) {
       ["live", "Ganti ke uang asli (password)"], ["simulasi", "Kembali ke simulasi"], ["mainnet", "Dompet uang asli"], ["start", "Tampilkan tombol bawah"], ["help", "Bantuan"]].map(([command, description]) => ({ command: command!, description: description! })));
     void tg.startPolling();
   }
+  // Saved from the start: the start date survives a restart before the first trade, and the dashboard can show the goal.
+  if (!existsSync(GOAL_FILE)) try { saveGoal(); } catch (e) { console.log(`[target] gagal simpan: ${(e as Error).message}`); }
   console.log(`TARGET $${goal.goalUsd} (gabungan, tersimpan di ${GOAL_FILE}, sejak ${goal.since.slice(0, 16)}): ideal ${usdSigned(goal.ideal)} (${goal.n} trade) · realistis ${usdSigned(goal.real)} · cicil ${usdSigned(goal.cicil)}`);
   persist(); // the file exists from the start (the VPS scripts look for it)
   if (saved.problem) say(`[peringatan] ${saved.problem}`, `⚠️ <b>Catatan posisi bermasalah</b>\n${esc(saved.problem)}`);

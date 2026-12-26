@@ -77,8 +77,8 @@ function showTip(x,y,v,...rows){tip.replaceChildren(el("b",{},v),...rows.map(r=>
 const hideTip=()=>{tip.style.display="none"};
 function hover(e,...a){e.addEventListener("pointermove",v=>showTip(v.clientX,v.clientY,...a));e.addEventListener("pointerleave",hideTip);e.addEventListener("focus",()=>{const r=e.getBoundingClientRect();showTip(r.left,r.top,...a)});e.addEventListener("blur",hideTip);e.setAttribute("tabindex","0");e.setAttribute("aria-label",a.join(", "))}
 
-const RANGES=[["1","24 jam",DAY],["7","7 hari",7*DAY],["30","30 hari",30*DAY],["all","Semua",0]],VARS=[["real","Realistis"],["cicil","Cicil"],["ideal","Ideal"]],TABS=[["open","Terbuka"],["closed","Ditutup"],["wallets","Per wallet"],["rules","Aturan"]];
-const VAR_TXT={real:"sudah termasuk delay, biaya, dan slippage",cicil:"ikut menjual sebagian saat target menjual sebagian",ideal:"tanpa delay dan biaya jaringan, terlalu optimis"};
+const RANGES=[["1","24 jam",DAY],["7","7 hari",7*DAY],["30","30 hari",30*DAY],["all","Semua",0]],VARS=[["main","Uang asli"],["real","Realistis"],["cicil","Cicil"],["ideal","Ideal"]],TABS=[["open","Terbuka"],["closed","Ditutup"],["wallets","Per wallet"],["rules","Aturan"]];
+const VAR_TXT={main:"dari dompet bot, sudah termasuk semua biaya",real:"sudah termasuk delay, biaya, dan slippage",cicil:"ikut menjual sebagian saat target menjual sebagian",ideal:"tanpa delay dan biaya jaringan, terlalu optimis"};
 let D=null,S={range:"all",variant:"real",wallet:"",tab:"open"};
 const seg=(id,list,key)=>$(id).replaceChildren(...list.map(([v,t])=>{const b=el("button",{type:"button","aria-pressed":String(S[key]===v)},t);b.onclick=()=>{S[key]=v;seg(id,list,key);draw()};return b}));
 
@@ -106,7 +106,7 @@ function lineChart(q){
   const d=pts.map((p,i)=>(i?"L":"M")+x(p.t).toFixed(1)+" "+y(p.v).toFixed(1)).join("");
   s.append(sv("path",{d:d+"L"+x(q.now)+" "+y(0)+"L"+x(q.from)+" "+y(0)+"Z",fill:col,opacity:.1}),sv("path",{d,fill:"none",stroke:col,"stroke-width":2,"stroke-linejoin":"round","stroke-linecap":"round"}),sv("circle",{cx:x(q.now),cy:y(sum),r:5,fill:col,stroke:"#0e0f11","stroke-width":2}));
   box.replaceChildren(s);
-  if(none){box.append(el("div",{class:"empty"},el("b",{},"Belum ada trade selesai di rentang ini"),el("span",{class:"mut"},"Grafik terisi sendiri setelah bot membeli lalu menjual.")));return}
+  if(none){box.append(el("div",{class:"empty"},el("b",{},S.variant==="main"?"Belum ada trade uang asli di rentang ini":"Belum ada trade selesai di rentang ini"),el("span",{class:"mut"},S.variant==="main"?"Pilih Realistis untuk melihat hasil simulasi.":"Grafik terisi sendiri setelah bot membeli lalu menjual.")));return}
   const cur=sv("line",{y1:T,y2:H-B,stroke:"#757c8a",visibility:"hidden"}),dot=sv("circle",{r:5,fill:col,stroke:"#0e0f11","stroke-width":2,visibility:"hidden"}),hit=sv("rect",{x:0,y:0,width:W,height:H,fill:"transparent"});
   const real=pts.filter(p=>p.tr);let at=real.length-1;
   const pick=(p,cx,cy)=>{for(const e of[cur,dot])e.setAttribute("visibility","visible");cur.setAttribute("x1",x(p.t));cur.setAttribute("x2",x(p.t));dot.setAttribute("cx",x(p.t));dot.setAttribute("cy",y(p.v));showTip(cx,cy,usd(p.v),when(p.t),(p.tr[2]||"Token tanpa nama")+" "+usd(p.tr[5]))};
@@ -141,13 +141,14 @@ function item(name,mint,sub,right,rsub,c){
 }
 function table(headers,rows){return el("table",{},el("tr",{},...headers.map(h=>el("th",{},h))),...rows.map(r=>el("tr",{},...r.map(c=>c instanceof Node?c:el("td",{},c)))))}
 const money=v=>el("td",{class:cls(v)},usd(v)),pct=t=>t.n?Math.round(t.wins/t.n*100)+"%":"–",judge=j=>el("td",{},el("span",{class:"tag "+(j.includes(" ")?"":j)},j)),none=t=>el("div",{class:"none"},t);
+/** Posisi uang asli selalu tampil; posisi simulasi hanya di tampilan simulasi. */
+const realOpen=()=>(D.mainnet&&D.mainnet.open)||[],paperOpen=()=>S.variant==="main"?[]:D.positions,openCount=()=>realOpen().length+paperOpen().length;
 function pane(q){
   const P=$("pane"),out=[];
-  $("tabs").replaceChildren(...TABS.map(([v,t])=>{const n=v==="open"?D.positions.length:v==="closed"?q.list.length:null,b=el("button",{type:"button",role:"tab","aria-selected":String(S.tab===v)},t+(n?" "+n:""));b.onclick=()=>{S.tab=v;pane(slice())};return b}));
+  $("tabs").replaceChildren(...TABS.map(([v,t])=>{const n=v==="open"?openCount():v==="closed"?q.list.length:null,b=el("button",{type:"button",role:"tab","aria-selected":String(S.tab===v)},t+(n?" "+n:""));b.onclick=()=>{S.tab=v;pane(slice())};return b}));
   if(S.tab==="open"){
-    const real=(D.mainnet&&D.mainnet.open)||[];
-    for(const p of real)out.push(item(p.name,"","Uang asli, mengikuti "+p.label+", sejak "+hm(Date.parse(p.since)),"$"+p.usd.toFixed(2),p.state,""));
-    for(const p of D.positions.filter(p=>!S.wallet||p.label===S.wallet)){const c=p.changePct;out.push(item(p.name,p.mint,"Mengikuti "+p.label+", dipegang "+ago(Date.now()-p.entryMs)+(p.onlyCicil?", tinggal sisa cicil":p.sellAt>Date.now()?", rencana jual "+hm(p.sellAt):""),c==null?"$"+p.usd.toFixed(2):(c<0?"−":"+")+Math.abs(c).toFixed(1)+"%",c==null?"modal simulasi":"modal $"+p.usd.toFixed(2)+", harga "+hm(p.priceAt),c==null?"":cls(c)))}
+    for(const p of realOpen().filter(p=>!S.wallet||p.label===S.wallet))out.push(item(p.name,"","Uang asli, mengikuti "+p.label+", sejak "+hm(Date.parse(p.since)),"$"+p.usd.toFixed(2),p.state,""));
+    for(const p of paperOpen().filter(p=>!S.wallet||p.label===S.wallet)){const c=p.changePct;out.push(item(p.name,p.mint,"Mengikuti "+p.label+", dipegang "+ago(Date.now()-p.entryMs)+(p.onlyCicil?", tinggal sisa cicil":p.sellAt>Date.now()?", rencana jual "+hm(p.sellAt):""),c==null?"$"+p.usd.toFixed(2):(c<0?"−":"+")+Math.abs(c).toFixed(1)+"%",c==null?"modal simulasi":"modal $"+p.usd.toFixed(2)+", harga "+hm(p.priceAt),c==null?"":cls(c)))}
     if(!out.length)out.push(none("Tidak ada posisi terbuka. Bot membeli saat target membeli."));
   }else if(S.tab==="closed"){
     for(const t of q.list.slice(-50).reverse())out.push(item(t[2],t[3],"Mengikuti "+t[1],usd(t[5]),when(t[0]),cls(t[5])));
@@ -164,31 +165,33 @@ function pane(q){
   P.replaceChildren(...out);
 }
 function draw(){
-  if(!D)return;const q=slice(),sum=q.before+q.list.reduce((a,t)=>a+t[5],0),wins=q.list.filter(t=>t[5]>0).length,ps=q.list.map(t=>t[5]);
-  $("heroT").textContent="Untung-rugi simulasi, "+VAR_TXT[S.variant];$("heroV").textContent=q.list.length?usd(sum):"$0.00";$("heroV").className="v "+(q.list.length?cls(sum):"");
+  if(!D)return;side();const q=slice(),sum=q.before+q.list.reduce((a,t)=>a+t[5],0),wins=q.list.filter(t=>t[5]>0).length,ps=q.list.map(t=>t[5]);
+  $("heroT").textContent=(S.variant==="main"?"Untung-rugi uang asli, ":"Untung-rugi simulasi, ")+VAR_TXT[S.variant];$("heroV").textContent=q.list.length?usd(sum):"$0.00";$("heroV").className="v "+(q.list.length?cls(sum):"");
   const st=(t,v,c)=>el("div",{},el("b",{class:c||""},v),el("span",{},t));
   $("stats").replaceChildren(st("Trade selesai",String(ps.length)),st("Menang",ps.length?Math.round(wins/ps.length*100)+"%":"–"),st("Rata-rata",ps.length?usd(sum/ps.length):"–"),st("Terbaik",ps.length?usd(Math.max(...ps)):"–",ps.length?cls(Math.max(...ps)):""),st("Terburuk",ps.length?usd(Math.min(...ps)):"–",ps.length?cls(Math.min(...ps)):""));
   hideTip();lineChart(q);barChart(q);pane(q);
 }
 function side(){
-  const b=D.bot,m=D.mainnet,fact=(k,v)=>el("div",{},el("span",{class:"mut"},k),el("b",{},v));
+  const b=D.bot,m=D.mainnet,kind=S.variant==="main"?"main":"real",fact=(k,v)=>el("div",{},el("span",{class:"mut"},k),el("b",{},v));
   $("mode").textContent=b.mainnetEnabled?"Uang asli menyala":"Mode simulasi";
   $("state").replaceChildren(el("span",{class:"dot "+(!b.alive?"bad":b.stopped?"warn":"ok")}),!b.alive?"Bot tidak terdeteksi":b.stopped?"Berhenti membeli":"Bot jalan");
-  $("facts").replaceChildren(fact("Target",(b.targets||[]).join(", ")||"–"),fact("Posisi terbuka",String(D.positions.length)),fact("Kabar terakhir",b.ageSec==null?"belum ada":b.ageSec<60?b.ageSec+" detik lalu":ago(b.ageSec*1e3)+" lalu"));
-  const g=D.goal,G=$("goal");if(g){const p=Math.max(0,Math.min(100,g.real/g.goalUsd*100));G.replaceChildren(el("h2",{},"Target untung $"+g.goalUsd),el("div",{class:"big "+cls(g.real)},usd(g.real)),el("div",{class:"sub"},"Realistis, sejak "+dm(Date.parse(g.since))),el("div",{class:"meter",role:"img","aria-label":p.toFixed(0)+"% dari target"},el("i",{style:"width:"+p+"%"})))}G.hidden=!g;
+  $("facts").replaceChildren(fact("Target",(b.targets||[]).join(", ")||"–"),fact("Posisi terbuka",String(openCount())),fact("Kabar terakhir",b.ageSec==null?"belum ada":b.ageSec<60?b.ageSec+" detik lalu":ago(b.ageSec*1e3)+" lalu"));
+  const mg=m&&m.goal,g=kind==="main"?mg&&{goalUsd:mg.goalUsd,since:mg.since,real:mg.pnlUsd}:D.goal,G=$("goal");if(g){const p=Math.max(0,Math.min(100,g.real/g.goalUsd*100));G.replaceChildren(el("h2",{},"Target untung $"+g.goalUsd),el("div",{class:"big "+cls(g.real)},usd(g.real)),el("div",{class:"sub"},(kind==="main"?"Uang asli, sejak ":"Simulasi realistis, sejak ")+dm(Date.parse(g.since))),el("div",{class:"meter",role:"img","aria-label":p.toFixed(0)+"% dari target"},el("i",{style:"width:"+p+"%"})))}G.hidden=!g;
   const k=b.quotaPct,Q=$("quota");if(k!=null)Q.replaceChildren(el("h2",{},"Kuota Helius"),el("div",{class:"big"},k.toFixed(1)+"%"),el("div",{class:"sub"},b.quotaExhausted?"Habis, bot berhenti membeli":"terpakai bulan ini"),el("div",{class:"meter "+(b.quotaExhausted||k>=95?"bad":k>=80?"warn":"")},el("i",{style:"width:"+Math.min(100,k)+"%"})));Q.hidden=k==null;
-  const M=$("main");M.replaceChildren(el("h2",{},"Uang asli hari ini"),m?el("div",{class:"big "+cls(m.pnlUsd)},usd(m.pnlUsd)):el("div",{class:"sub"},"Belum dipakai. Semua angka di halaman ini simulasi."),...(m?[el("div",{class:"sub"},m.trades+" trade, "+m.open.length+" posisi terbuka")]:[]));
+  const M=$("main");M.replaceChildren(el("h2",{},"Uang asli hari ini"),m?el("div",{class:"big "+cls(m.pnlUsd)},usd(m.pnlUsd)):el("div",{class:"sub"},"Belum dipakai. Semua angka simulasi."),...(m?[el("div",{class:"sub"},m.trades+" trade, "+m.open.length+" posisi terbuka")]:[]));
   // aktivitas: jumlah trade realistis per hari
   const t0=new Date();t0.setHours(0,0,0,0);const days=[];for(let i=34;i>=0;i--){const d=new Date(t0);d.setDate(d.getDate()-i);days.push(d.getTime())}
-  const cnt=days.map((d,i)=>D.trades.filter(t=>t[4]==="real"&&t[0]>=d&&t[0]<(days[i+1]||Infinity)).length),mx=Math.max(1,...cnt),shades=["#1c4a30","#2c7a4c","#46b872","#66ff99"];
+  const cnt=days.map((d,i)=>D.trades.filter(t=>t[4]===kind&&t[0]>=d&&t[0]<(days[i+1]||Infinity)).length),mx=Math.max(1,...cnt),shades=["#1c4a30","#2c7a4c","#46b872","#66ff99"];
   $("heatSub").textContent=cnt.filter(Boolean).length+" dari 35 hari ada trade";
   $("heat").replaceChildren(...days.map((d,i)=>{const c=el("i",{role:"img"});if(cnt[i])c.style.background=shades[Math.ceil(cnt[i]/mx*4)-1];hover(c,cnt[i]+" trade",dt(d,{weekday:"long",day:"numeric",month:"long"}));if(!cnt[i])c.removeAttribute("tabindex");return c}));
-  $("strip").replaceChildren(...D.trades.filter(t=>t[4]==="real").slice(-10).reverse().map(t=>el("span",{},(t[2]||"Tanpa nama").slice(0,18)+" ",el("b",{class:cls(t[5])},usd(t[5])))));
+  $("strip").replaceChildren(...D.trades.filter(t=>t[4]===kind).slice(-10).reverse().map(t=>el("span",{},(t[2]||"Tanpa nama").slice(0,18)+" ",el("b",{class:cls(t[5])},usd(t[5])))));
   const ws=[...new Set([...(b.targets||[]),...D.wallets.map(w=>w.label)])];if(S.wallet&&!ws.includes(S.wallet))S.wallet="";
   const sel=$("wallet");if(document.activeElement!==sel){sel.replaceChildren(el("option",{value:""},"Semua wallet"),...ws.map(w=>el("option",{value:w},w)));sel.value=S.wallet}
 }
-let lastJson="";
-async function load(){try{const r=await fetch("/api/overview");if(r.status===401){location.reload();return}if(!r.ok)throw 0;D=await r.json();side();
+let lastJson="",wasLive=null;
+async function load(){try{const r=await fetch("/api/overview");if(r.status===401){location.reload();return}if(!r.ok)throw 0;D=await r.json();
+  // tampilan mengikuti mode bot saat mode berganti; setelah itu pilihanmu di tombol tetap dipakai
+  const isLive=!!D.bot.mainnetEnabled;if(isLive!==(wasLive??false)){S.variant=isLive?"main":"real";seg("variant",VARS,"variant");lastJson=""}wasLive=isLive;side();
   // gambar ulang hanya kalau datanya berubah, supaya tooltip dan posisi baca tidak terganggu
   const j=JSON.stringify([D.trades.length,D.trades.at(-1),D.positions,D.wallets,D.mainnet,Math.floor(Date.now()/3e5)]);if(j!==lastJson){lastJson=j;draw()}
 }catch(e){$("state").replaceChildren(el("span",{class:"dot bad"}),"Gagal memuat, dicoba lagi")}}

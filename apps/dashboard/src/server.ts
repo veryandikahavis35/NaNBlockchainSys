@@ -10,7 +10,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
-import { readJson, readStatus, ruleReports, tradeHistory, walletReports, type MainnetBookData, type MainnetPosition, type SavedPosition } from "@swi/core";
+import { mainnetTrades, readJson, readStatus, ruleReports, tradeHistory, walletReports, type MainnetBookData, type MainnetPosition, type SavedPosition } from "@swi/core";
 import { LoginLimiter, Sessions, parseCookies, sameSecret } from "./auth.ts";
 import { loginPage, appPage } from "./page.ts";
 
@@ -65,7 +65,8 @@ function overview() {
   }));
   const { trades, before } = tradeHistory(dir);
   return {
-    positions, before, trades: trades.map((t) => [Date.parse(t.time), t.label, t.name, t.token, t.variant, t.pnl]),
+    positions, before: { ...before, main: 0 },
+    trades: [...trades, ...mainnetTrades(dir).map((t) => ({ ...t, variant: "main" }))].map((t) => [Date.parse(t.time), t.label, t.name, t.token, t.variant, t.pnl] as const).sort((a, b) => a[0] - b[0]),
     now: new Date().toISOString(), minTrades,
     bot: { alive, ageSec: ageMs === null ? null : Math.round(ageMs / 1000), ...(status ? { mode: status.mode, stopped: status.stopped, mainnetEnabled: status.mainnetEnabled, quotaPct: status.quotaPct, quotaExhausted: status.quotaExhausted, targets: status.targets } : {}) },
     goal,
