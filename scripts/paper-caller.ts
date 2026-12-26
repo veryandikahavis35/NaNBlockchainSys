@@ -22,7 +22,7 @@
  */
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { AccountWatch, tradeKey, keySignature, QuotaGuard, makeFailoverRpc, tradingMode, LiveLock, quotaWarnPct, writeJsonAtomic, fetchUsage, isQuotaError, DryRunner, MainnetBook, extendUntil, parseMinutes, parseLossUsd, MainnetTrader, landedSwapPrice as landedPrice, loadWallet, type BuyResult, type SellResult, LogStream, Metrics, SolanaRpcProvider, TelegramBot, type TgButton, TxFetcher, isOpen, loadControl, loadPositions, resumeAt, saveControl, savePositions, short, toSaved, base58 as b58, decodeCurve, swapPrice, pumpTradeEvents, judge, parseMinHolders, summarize, type FilterRow, type LogEvent, type Tally, type Verdict, type CicilSnap, type CicilTodo, type RpcTransaction, type DryResult, type SavedPosition, type SignatureInfo } from "@swi/core";
+import { AccountWatch, tradeKey, keySignature, QuotaGuard, makeFailoverRpc, tradingMode, LiveLock, quotaWarnPct, writeJsonAtomic, fetchUsage, isQuotaError, DryRunner, MainnetBook, extendUntil, parseMinutes, parseGoalUsd, parseLossUsd, MainnetTrader, landedSwapPrice as landedPrice, loadWallet, type BuyResult, type SellResult, LogStream, Metrics, SolanaRpcProvider, TelegramBot, type TgButton, TxFetcher, isOpen, loadControl, loadPositions, resumeAt, saveControl, savePositions, short, toSaved, base58 as b58, decodeCurve, swapPrice, pumpTradeEvents, judge, parseMinHolders, summarize, type FilterRow, type LogEvent, type Tally, type Verdict, type CicilSnap, type CicilTodo, type RpcTransaction, type DryResult, type SavedPosition, type SignatureInfo } from "@swi/core";
 import {
   esc, kfmt, usdSigned, pctSigned, tgHead, holdTxt, hhmmss, // notifikasi Telegram (packages/core/src/tg-format.ts)
   keysOf, isSigner, median, ownerDeltas, episodes, positionAt, QUOTE_MINTS, // strategi (packages/core/src/strategy.ts)
@@ -321,7 +321,7 @@ const clock = (ms: number) => new Date(ms).toLocaleTimeString("en-GB", { timeZon
 // ---------- combined profit goal: one goal for all targets, kept in a file so restarts and code updates do not reset it ----------
 const GOAL_FILE = "targets/paper-goal.json";
 const GOAL_USD = Number(process.env.PAPER_GOAL_USD ?? 50);
-interface Goal { goalUsd: number; since: string; ideal: number; n: number; wins: number; real: number; rN: number; cicil: number; cN: number; reachedIdeal: string | null; reachedReal: string | null; /** results already in the sums (variant:buy signature), newest last */ counted?: string[]; done?: Omit<Goal, "done" | "counted">[] }
+interface Goal { goalUsd: number; since: string; ideal: number; n: number; wins: number; real: number; rN: number; cicil: number; cN: number; reachedIdeal: string | null; reachedReal: string | null; /** amount set with /target, wins over PAPER_GOAL_USD */ custom?: boolean; /** results already in the sums (variant:buy signature), newest last */ counted?: string[]; done?: Omit<Goal, "done" | "counted">[] }
 const newGoal = (): Goal => ({ goalUsd: GOAL_USD, since: new Date().toISOString(), ideal: 0, n: 0, wins: 0, real: 0, rN: 0, cicil: 0, cN: 0, reachedIdeal: null, reachedReal: null });
 const loadGoal = (): Goal => {
   try { if (existsSync(GOAL_FILE)) return { ...newGoal(), ...(JSON.parse(readFileSync(GOAL_FILE, "utf8")) as Partial<Goal>) }; }
@@ -329,7 +329,7 @@ const loadGoal = (): Goal => {
   return newGoal();
 };
 const goal = loadGoal();
-if (process.env.PAPER_GOAL_USD) goal.goalUsd = GOAL_USD;
+if (process.env.PAPER_GOAL_USD && !goal.custom) goal.goalUsd = GOAL_USD;
 const saveGoal = () => { writeFileSync(GOAL_FILE + ".tmp", JSON.stringify(goal, null, 1)); renameSync(GOAL_FILE + ".tmp", GOAL_FILE); };
 const goalBar = (v: number) => { const f = Math.max(0, Math.min(10, Math.floor((v / goal.goalUsd) * 10))); return "▓".repeat(f) + "░".repeat(10 - f); };
 const goalPct = (v: number) => `${Math.max(0, (v / goal.goalUsd) * 100).toFixed(0)}%`;
@@ -1981,6 +1981,7 @@ async function live(minutes: number) {
         return `⏳ <b>MAINNET DIPERPANJANG ${min} MENIT</b>\n${tok}\n⏰ Jual otomatis uang asli jam <b>${clock(until)}</b> ${TZ_LBL}${capped ? " (batas paling lama 2 jam sejak beli)" : ""}\n🏃 Kalau target jual (berapa pun jumlahnya), uang asli tetap ikut dijual semua.\n📋 Devnet tidak berubah.\n<i>/sell nama_token → jual sekarang</i>`;
       }).join("\n\n");
     });
+    const goalButtons = (cmd: string, now: number): TgButton[][] => [[25, 50, 100, 200].map((v) => ({ text: `${v === now ? "✅ " : ""}$${v}`, run: `${cmd} ${v}` }))];
     tg.command("mainnettarget", async (args) => {
       if (!mBook) return `💰 Mainnet tidak tersedia: ${esc(mainErr)}.`;
       if ((args[0] ?? "").toLowerCase() === "reset") {
@@ -1988,11 +1989,18 @@ async function live(minutes: number) {
         console.log(`[mainnet] target direset lewat Telegram (lama: ${usdSigned(old.pnlUsd)}, ${old.trades} trade)`);
         return `🔄 Target mainnet lama disimpan (${usdSigned(old.pnlUsd)}, ${old.trades} trade). Target baru $${mBook.goal.goalUsd} mulai dari $0.`;
       }
+      if (args.length) {
+        const usd = parseGoalUsd(args.join(" ")), before = mBook.goal.goalUsd;
+        if (usd === null) return "❌ Angka target tidak terbaca. Contoh: <code>/mainnettarget 100</code> (dari $1 sampai $100.000).";
+        mBook.setGoalUsd(usd);
+        console.log(`[mainnet] target diubah lewat Telegram: $${before} → $${usd}`);
+        return `✅ Target uang asli diubah dari $${before} menjadi <b>$${usd}</b>. Hasil sejauh ini tetap dihitung.\n${mainGoalLine()}`;
+      }
       const g = mBook.goal;
-      return [`🏆 <b>Target untung uang asli: $${g.goalUsd}</b> (hanya ${[...MAINNET.labels].map(esc).join(", ")})`,
+      return { buttons: goalButtons("mainnettarget", g.goalUsd), text: [`🏆 <b>Target untung uang asli: $${g.goalUsd}</b> (hanya ${[...MAINNET.labels].map(esc).join(", ")})`,
         `📅 Sejak ${esc(g.since.slice(0, 16).replace("T", " "))} UTC · tidak ter-reset saat restart`, mainGoalLine(),
         ...(g.reached ? [`✅ Tercapai ${esc(g.reached.slice(0, 16).replace("T", " "))} UTC`] : []),
-        `📅 ${esc(mainDay())}`, "<i>/mainnettarget reset → simpan yang lama, mulai target baru</i>"].join("\n");
+        `📅 ${esc(mainDay())}`, "Ubah target lewat tombol, atau ketik <code>/mainnettarget 75</code>.", "<i>/mainnettarget reset → simpan yang lama, mulai lagi dari $0</i>"].join("\n") };
     });
     const mainStop = async () => {
       if (!mBook) return `💰 Mainnet tidak tersedia: ${esc(mainErr)}.`;
@@ -2070,11 +2078,23 @@ async function live(minutes: number) {
     tg.command("target", async (args) => {
       if ((args[0] ?? "").toLowerCase() === "reset") {
         const { done, counted: _counted, ...old } = goal;
-        Object.assign(goal, newGoal(), { done: [...(done ?? []), old] });
+        Object.assign(goal, newGoal(), { done: [...(done ?? []), old], ...(old.custom ? { goalUsd: old.goalUsd } : {}) });
         saveGoal();
         return `🔄 Target lama disimpan (ideal ${usdSigned(old.ideal)}, ${old.n} trade). Target baru $${goal.goalUsd} mulai dari $0.`;
       }
-      return [
+      if (args.length) {
+        const usd = parseGoalUsd(args.join(" "));
+        if (usd === null) return "❌ Angka target tidak terbaca. Contoh: <code>/target 100</code> (dari $1 sampai $100.000).";
+        const before = goal.goalUsd, now = new Date().toISOString();
+        goal.goalUsd = usd; goal.custom = true;
+        // Already past the new amount: marked as reached now, without the announcement of a fresh win.
+        goal.reachedIdeal = goal.ideal >= usd ? goal.reachedIdeal ?? now : null;
+        goal.reachedReal = goal.real >= usd ? goal.reachedReal ?? now : null;
+        saveGoal();
+        console.log(`[target] diubah lewat Telegram: $${before} → $${usd}`);
+        return `✅ Target untung diubah dari $${before} menjadi <b>$${usd}</b>. Hasil sejauh ini tetap dihitung.\n${goalLine()}`;
+      }
+      const text = [
         ...(control.stopped ? ["⛔ <b>Trader sedang dihentikan</b> (/lanjut)"] : []),
         `🏆 <b>Target untung gabungan semua target: $${goal.goalUsd}</b>`,
         `📅 Sejak ${esc(goal.since.slice(0, 16).replace("T", " "))} UTC · tidak ter-reset saat restart`,
@@ -2082,8 +2102,10 @@ async function live(minutes: number) {
         `• Realistis: ${goalBar(goal.real)} <b>${usdSigned(goal.real)}</b> (${goalPct(goal.real)}) · ${goal.rN} trade${goal.reachedReal ? " ✅" : ""}`,
         `• Cicil: <b>${usdSigned(goal.cicil)}</b> · ${goal.cN} trade`,
         ...(mBook ? [mainGoalLine() + " (/mainnettarget)"] : []),
-        `<i>/target reset → simpan yang lama, mulai target baru</i>`,
+        "", `Ubah target lewat tombol, atau ketik <code>/target 75</code>.`,
+        `<i>/target reset → simpan yang lama, mulai lagi dari $0</i>`,
       ].join("\n");
+      return { text, buttons: goalButtons("target", goal.goalUsd) };
     });
     // ---- buttons: each one runs a command above, so typing and pressing always do the same ----
     const menu = () => {
@@ -2109,9 +2131,9 @@ async function live(minutes: number) {
     }));
     const HELP: Record<string, [string, string]> = {
       dasar: ["📘 Cara kerja", "📘 <b>Cara kerja bot</b>\n1. Bot memantau wallet target.\n2. Target beli token → bot ikut beli kalau token lolos saringan.\n3. Target jual, atau waktunya habis → bot ikut jual.\n\n🧪 <b>Simulasi</b>: semua dihitung dengan harga asli, tapi tidak ada uang yang dipakai.\n💰 <b>Uang asli</b>: bot membeli sungguhan dari dompetnya sendiri."],
-      pantau: ["📊 Memantau", "📊 <b>Memantau</b>\n/status → keadaan bot, kuota Helius, koneksi\n/posisi → posisi terbuka, dengan tombol jual\n/target → progres target untung $" + goal.goalUsd + "\n/saringan → hasil trade yang lolos dan yang ditolak\n/kering → order asli diuji tanpa dikirim"],
+      pantau: ["📊 Memantau", "📊 <b>Memantau</b>\n/status → keadaan bot, kuota Helius, koneksi\n/posisi → posisi terbuka, dengan tombol jual\n/target → progres target untung\n/target <i>dollar</i> → ubah angka target\n/saringan → hasil trade yang lolos dan yang ditolak\n/kering → order asli diuji tanpa dikirim"],
       kendali: ["🎛 Mengendalikan", "🎛 <b>Mengendalikan</b>\n/stop → berhenti beli token baru, posisi terbuka tetap dijaga\n/lanjut → mulai beli lagi\n/sell <i>nama_token</i> → jual satu posisi sekarang\n/darurat → berhenti beli dan jual semua sekarang, <b>tanpa bertanya lagi</b>"],
-      uang: ["💰 Uang asli", "💰 <b>Uang asli</b> (hanya " + [...MAINNET.labels].map(esc).join(", ") + ")\n/live → nyalakan, " + (liveLock.ready ? "password diminta" : "butuh LIVE_PASSWORD di .env VPS") + " (sama dengan /mainnetlanjut)\n/simulasi → matikan uang asli (sama dengan /mainnetstop)\n/mainnet → saldo dompet dan hasil hari ini\n/modetidur <i>dollar</i> → nyalakan dengan batas rugi, untuk ditinggal\n/modetidurmati → matikan mode tidur dan uang asli\n/perpanjang <i>menit</i> → tahan posisi uang asli lebih lama\n/mainnettarget → target untung uang asli\n\n🛑 Batas rugi −$" + MAINNET.dailyLossUsd + "/hari. Uang asli selalu mati lagi setelah bot restart."],
+      uang: ["💰 Uang asli", "💰 <b>Uang asli</b> (hanya " + [...MAINNET.labels].map(esc).join(", ") + ")\n/live → nyalakan, " + (liveLock.ready ? "password diminta" : "butuh LIVE_PASSWORD di .env VPS") + " (sama dengan /mainnetlanjut)\n/simulasi → matikan uang asli (sama dengan /mainnetstop)\n/mainnet → saldo dompet dan hasil hari ini\n/modetidur <i>dollar</i> → nyalakan dengan batas rugi, untuk ditinggal\n/modetidurmati → matikan mode tidur dan uang asli\n/perpanjang <i>menit</i> → tahan posisi uang asli lebih lama\n/mainnettarget → target untung uang asli, bisa diubah\n\n🛑 Batas rugi −$" + MAINNET.dailyLossUsd + "/hari. Uang asli selalu mati lagi setelah bot restart."],
     };
     tg.command("help", async (args) => {
       const topics = Object.entries(HELP).map(([k, [title]]) => ({ text: title, run: `help ${k}` }));

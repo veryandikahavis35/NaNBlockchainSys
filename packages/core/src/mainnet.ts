@@ -438,7 +438,7 @@ export function parseMinutes(s: string): number | null {
   return n >= 0.1 && n <= 60 ? n : null;
 }
 /** Profit goal of the real-money trades. Only reset on the user's request (`resetGoal`), never by a restart or new code. */
-export interface MainnetGoal { goalUsd: number; since: string; pnlUsd: number; trades: number; wins: number; reached: string | null }
+export interface MainnetGoal { goalUsd: number; since: string; pnlUsd: number; trades: number; wins: number; reached: string | null; /** amount set by the user, kept on a reset */ custom?: boolean }
 /** Sleep mode (/modetidur N): net result since it was switched on. Its own count, so midnight does not reset it. */
 export interface MainnetSleep { limitUsd: number; since: string; pnlUsd: number; trades: number }
 export interface MainnetBookData { day: string; pnlUsd: number; trades: number; positions: MainnetPosition[]; goal?: MainnetGoal; goalsDone?: MainnetGoal[]; sleep?: MainnetSleep }
@@ -446,6 +446,14 @@ export interface MainnetBookData { day: string; pnlUsd: number; trades: number; 
 export function parseLossUsd(s: string): number | null {
   const m = /^\(?\$?\s*(\d+(?:[.,]\d+)?)\s*(?:\$|usd|dollar|dolar)?\)?$/i.exec(s.trim()), n = m ? Number(m[1]!.replace(",", ".")) : NaN;
   return n >= 0.1 && n <= 1000 ? n : null;
+}
+
+/** "100", "$100", "1.000", "75,5" → dollars; null when it is not a usable profit goal ($1 to $100,000). */
+export function parseGoalUsd(s: string): number | null {
+  const m = /^\$?\s*(\d+(?:[.,]\d+)*)\s*(?:\$|usd|dollar|dolar)?$/i.exec(s.trim());
+  if (!m) return null;
+  const t = m[1]!, n = Number(/^\d{1,3}(?:[.,]\d{3})+$/.test(t) ? t.replace(/[.,]/g, "") : t.replace(",", "."));
+  return n >= 1 && n <= 100_000 ? Math.round(n * 100) / 100 : null;
 }
 
 /** Calendar day in the given offset (WIB = +7). */
@@ -473,7 +481,9 @@ export class MainnetBook {
   private newGoal(): MainnetGoal { return { goalUsd: this.limits.goalUsd ?? 50, since: new Date(this.now()).toISOString(), pnlUsd: 0, trades: 0, wins: 0, reached: null }; }
   get goal(): MainnetGoal { return (this.data.goal ??= this.newGoal()); }
   /** Keeps the old goal in goalsDone and starts a new one from $0 (only on the user's request). */
-  resetGoal(): MainnetGoal { const old = this.goal; (this.data.goalsDone ??= []).push(old); this.data.goal = this.newGoal(); this.save(); return old; }
+  resetGoal(): MainnetGoal { const old = this.goal; (this.data.goalsDone ??= []).push(old); this.data.goal = { ...this.newGoal(), ...(old.custom ? { goalUsd: old.goalUsd, custom: true } : {}) }; this.save(); return old; }
+  /** Changes the amount only; the result so far stays. */
+  setGoalUsd(usd: number) { const g = this.goal; g.goalUsd = usd; g.custom = true; g.reached = g.pnlUsd >= usd ? g.reached ?? new Date(this.now()).toISOString() : null; this.save(); }
   private roll() { const k = dayKey(this.now()); if (this.data.day !== k) { this.data.day = k; this.data.pnlUsd = 0; this.data.trades = 0; } }
   save() {
     const tmp = this.file + ".tmp", fd = openSync(tmp, "w");
