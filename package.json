@@ -25,7 +25,9 @@
     "wallet": "tsx --env-file-if-exists=.env scripts/wallet.ts",
     "demo:random": "tsx --env-file-if-exists=.env scripts/verify-mainnet.ts",
     "analyze": "tsx --env-file-if-exists=.env scripts/analyze-wallet.ts",
-    "paper": "tsx --env-file-if-exists=.env scripts/paper-caller.ts"
+    "paper": "tsx --env-file-if-exists=.env scripts/paper-caller.ts",
+    "dev:dashboard": "npm run dev -w @swi/dashboard",
+    "start:dashboard": "npm run start -w @swi/dashboard"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
