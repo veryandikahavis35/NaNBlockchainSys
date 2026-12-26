@@ -5,7 +5,7 @@
  *   tidak pernah membuka file dompet. Private key tidak ada di sini.
  * - Wajib login (DASHBOARD_PASSWORD, minimal 12 karakter). Tanpa itu server menolak jalan.
  * - Default hanya mendengarkan 127.0.0.1. Dari laptop, buka lewat terowongan SSH:  ssh -L 4100:127.0.0.1:4100 user@vps
- *   Kalau mau dibuka lewat internet, taruh di belakang HTTPS (Caddy/nginx) dan set DASHBOARD_HOST sendiri.
+ *   Lewat internet: sudo bash setup-vps.sh web <domain> memasangnya di belakang nginx + HTTPS.
  */
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { join } from "node:path";
@@ -24,6 +24,8 @@ const port = Number(process.env.DASHBOARD_PORT ?? 4100);
 const dir = process.env.DASHBOARD_TARGETS_DIR ?? "targets";
 const minTrades = Number(process.env.DASHBOARD_MIN_TRADES ?? 15);
 const secureCookie = process.env.DASHBOARD_SECURE_COOKIE === "1";
+/** Di belakang nginx (setup-vps.sh web) alamat pengunjung ada di X-Real-IP; tanpa ini satu orang asing bisa mengunci login semua orang. */
+const trustProxy = process.env.DASHBOARD_TRUST_PROXY === "1";
 const sessions = new Sessions(process.env.DASHBOARD_SECRET || randomBytes(32).toString("hex"));
 const limiter = new LoginLimiter();
 if (!["127.0.0.1", "localhost", "::1"].includes(host)) console.warn(`[dashboard] PERINGATAN: mendengarkan di ${host}. Pastikan ada HTTPS di depannya dan DASHBOARD_SECURE_COOKIE=1.`);
@@ -67,7 +69,7 @@ function overview() {
 createServer(async (req, res) => {
   try {
     const url = new URL(req.url ?? "/", "http://x");
-    const ip = req.socket.remoteAddress ?? "?";
+    const ip = (trustProxy && String(req.headers["x-real-ip"] ?? "")) || (req.socket.remoteAddress ?? "?");
     const authed = sessions.valid(parseCookies(req.headers.cookie)["sid"]);
     if (req.method === "POST" && url.pathname === "/login") {
       if (limiter.blocked(ip)) return send(res, 429, loginPage("Terlalu banyak percobaan. Coba lagi 15 menit lagi."));

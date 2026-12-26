@@ -4,7 +4,8 @@
 #   sudo bash setup-vps.sh perbarui  new code for a running trader; goes back to the old code if it does not start
 #   sudo bash setup-vps.sh pindah   put the targets/ data in place, then start the trader
 #   sudo bash setup-vps.sh dompet   make the bot's own wallet for MAINNET (once); prints only its address
-# No port is opened. Paper trading, except MAINNET: after "dompet" and the user's /mainnetlanjut on Telegram the trader
+#   sudo bash setup-vps.sh web DOMAIN  open the dashboard on https://DOMAIN through nginx (other sites are not touched)
+# No port is opened, except by "web". Paper trading, except MAINNET: after "dompet" and the user's /mainnetlanjut on Telegram the trader
 # also trades D4CS with real money from that wallet (see scripts/paper-caller.ts). The key file never leaves the VPS.
 set -euo pipefail
 
@@ -243,10 +244,63 @@ perbarui() {
   die "kode baru tidak mau jalan; kode lama sudah dikembalikan dan dinyalakan lagi"
 }
 
+# The dashboard on the internet: its own nginx file and its own certificate. Other sites on this VPS stay as they are.
+web() {
+  local d="${1:-}" conf="${NGX:-/etc/nginx}/conf.d/$SVC-dashboard.conf" live="${LE:-/etc/letsencrypt}/live" port
+  [[ "$d" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?\.[a-z]+$ ]] || die "pakai: setup-vps.sh web nama.domain.com"
+  systemctl is-active --quiet "$SVC-dashboard" || die "dashboard belum jalan; isi DASHBOARD_PASSWORD (minimal 12 karakter) lalu jalankan pasang"
+  export DEBIAN_FRONTEND=noninteractive
+  command -v nginx >/dev/null && command -v certbot >/dev/null || { apt-get update -qq; apt-get install -y -qq nginx certbot python3-certbot-nginx >/dev/null; }
+  nginx -t -q || die "konfigurasi nginx yang sudah ada bermasalah; tidak diubah"
+  if nginx -T 2>/dev/null | awk -v own="$conf:" '/^# configuration file/ { skip = ($4 == own) } !skip' | grep -E '^[[:space:]]*server_name' | tr -s ' ;\t' '\n' | grep -Fx "$d" >/dev/null; then
+    die "$d sudah dipakai situs lain di VPS ini"
+  fi
+  getent hosts "$d" >/dev/null || die "$d belum mengarah ke mana pun (DNS)"
+  port="$(sed -n 's/^DASHBOARD_PORT=\([0-9][0-9]*\)$/\1/p' "$APP/.env" | tail -1)"; port="${port:-4100}"
+
+  if [ ! -f "$live/$SVC-dashboard/fullchain.pem" ] || ! grep -qF "server_name $d;" "$conf" 2>/dev/null; then
+    [ -f "$conf" ] && cp "$conf" "$conf.lama"
+    printf 'server {\n  listen 80;\n  server_name %s;\n  return 404;\n}\n' "$d" > "$conf"
+    if ! { nginx -t -q && systemctl reload nginx && certbot certonly --nginx --non-interactive --cert-name "$SVC-dashboard" -d "$d"; }; then
+      rm -f "$conf"; [ -f "$conf.lama" ] && mv "$conf.lama" "$conf"
+      systemctl reload nginx || true
+      die "sertifikat HTTPS gagal dibuat; nginx dikembalikan seperti semula"
+    fi
+    rm -f "$conf.lama"
+  fi
+  # The cookie only over HTTPS, and the login limit per visitor instead of one for everybody.
+  for v in DASHBOARD_SECURE_COOKIE DASHBOARD_TRUST_PROXY; do
+    sed -i "/^$v=/d" "$APP/.env"; [ -z "$(tail -c1 "$APP/.env")" ] || echo >> "$APP/.env"; echo "$v=1" >> "$APP/.env"
+  done
+  systemctl restart "$SVC-dashboard"
+  cat > "$conf" <<EOF3
+server {
+  listen 80;
+  server_name $d;
+  return 301 https://\$host\$request_uri;
+}
+server {
+  listen 443 ssl;
+  server_name $d;
+  ssl_certificate $live/$SVC-dashboard/fullchain.pem;
+  ssl_certificate_key $live/$SVC-dashboard/privkey.pem;
+  location / {
+    proxy_pass http://127.0.0.1:$port;
+    proxy_set_header Host \$host;
+    proxy_set_header X-Real-IP \$remote_addr;
+  }
+}
+EOF3
+  if ! nginx -t -q; then rm -f "$conf"; systemctl reload nginx || true; die "konfigurasi baru ditolak nginx; dihapus lagi, situs lain tidak berubah"; fi
+  systemctl reload nginx
+  echo "DASHBOARD TERBUKA: https://$d (login dengan DASHBOARD_PASSWORD)"
+}
+
 case "${1:-}" in
   pasang) pasang ;;
   pindah) pindah ;;
   perbarui) perbarui ;;
   dompet) dompet ;;
-  *) die "pakai: setup-vps.sh pasang|pindah|perbarui|dompet" ;;
+  web) web "${2:-}" ;;
+  *) die "pakai: setup-vps.sh pasang|pindah|perbarui|dompet|web" ;;
 esac
