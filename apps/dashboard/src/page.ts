@@ -78,7 +78,7 @@ const hideTip=()=>{tip.style.display="none"};
 function hover(e,...a){e.addEventListener("pointermove",v=>showTip(v.clientX,v.clientY,...a));e.addEventListener("pointerleave",hideTip);e.addEventListener("focus",()=>{const r=e.getBoundingClientRect();showTip(r.left,r.top,...a)});e.addEventListener("blur",hideTip);e.setAttribute("tabindex","0");e.setAttribute("aria-label",a.join(", "))}
 
 const RANGES=[["1","24 jam",DAY],["7","7 hari",7*DAY],["30","30 hari",30*DAY],["all","Semua",0]],VARS=[["main","Uang asli"],["real","Realistis"],["cicil","Cicil"],["ideal","Ideal"]],TABS=[["open","Terbuka"],["closed","Ditutup"],["wallets","Per wallet"],["rules","Aturan"]];
-const VAR_TXT={main:"dari dompet bot, sudah termasuk semua biaya",real:"sudah termasuk delay, biaya, dan slippage",cicil:"ikut menjual sebagian saat target menjual sebagian",ideal:"tanpa delay dan biaya jaringan, terlalu optimis"};
+const VAR_TXT={main:"dari dompet bot, sudah termasuk semua biaya",real:"sudah termasuk delay, biaya, dan slippage",cicil:"menjual bertahap mengikuti target, tanpa delay",ideal:"menjual sekaligus, tanpa delay dan tx gagal"};
 let D=null,S={range:"all",variant:"real",wallet:"",tab:"open"};
 const seg=(id,list,key)=>$(id).replaceChildren(...list.map(([v,t])=>{const b=el("button",{type:"button","aria-pressed":String(S[key]===v)},t);b.onclick=()=>{S[key]=v;seg(id,list,key);draw()};return b}));
 
