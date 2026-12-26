@@ -51,7 +51,7 @@ pasang() {
 
   echo "[4/5] .env (hanya variabel yang dipakai trader)"
   if [ -f "$SRC/solbot.env" ]; then
-    (umask 077; tr -d '\r' < "$SRC/solbot.env" | grep -E '^(SOLANA_RPC_URL|SOLANA_WS_URL|RPC_MAX_RPS|HELIUS_[A-Z_]+|TELEGRAM_BOT_TOKEN|TELEGRAM_ALLOWED_CHAT_IDS|PAPER_[A-Z_]+|REAL_[A-Z_]+)=' > "$APP/.env.baru") || die ".env tidak berisi variabel yang dibutuhkan"
+    (umask 077; tr -d '\r' < "$SRC/solbot.env" | grep -E '^(SOLANA_RPC_URL|SOLANA_WS_URL|RPC_MAX_RPS|HELIUS_[A-Z_]+|TELEGRAM_BOT_TOKEN|TELEGRAM_ALLOWED_CHAT_IDS|PAPER_[A-Z_]+|REAL_[A-Z_]+|TRADING_MODE|SOLANA_RPC_FALLBACK_URL|DASHBOARD_[A-Z_]+)=' > "$APP/.env.baru") || die ".env tidak berisi variabel yang dibutuhkan"
     mv "$APP/.env.baru" "$APP/.env"
     shred -u "$SRC/solbot.env" 2>/dev/null || rm -f "$SRC/solbot.env"
   fi
@@ -92,7 +92,40 @@ ReadWritePaths=$APP/targets
 [Install]
 WantedBy=multi-user.target
 EOF
+  # Dashboard (read-only, localhost only). Only installed when DASHBOARD_PASSWORD (min 12 chars) is in .env.
+  if grep -qE '^DASHBOARD_PASSWORD=.{12,}' "$APP/.env"; then
+    cat > "/etc/systemd/system/$SVC-dashboard.service" <<EOF2
+[Unit]
+Description=Dashboard pemantau bot (hanya baca, localhost)
+After=network-online.target
+
+[Service]
+User=$SVC
+Group=$SVC
+WorkingDirectory=$APP
+Environment=TZ=Asia/Jakarta
+Environment=PATH=$NODE_DIR/bin:/usr/bin:/bin
+ExecStart=$NODE_DIR/bin/node node_modules/tsx/dist/cli.mjs --env-file=.env apps/dashboard/src/server.ts
+Restart=always
+RestartSec=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF2
+    DASH=1
+  else
+    DASH=0
+    echo "      Dashboard: DASHBOARD_PASSWORD kosong atau kurang dari 12 karakter, dashboard TIDAK dipasang."
+  fi
   systemctl daemon-reload
+  if [ "$DASH" = 1 ]; then
+    systemctl enable --now "$SVC-dashboard" >/dev/null
+    echo "      Dashboard menyala di 127.0.0.1:4100. Dari laptop: ssh -L 4100:127.0.0.1:4100 <user>@<vps>, lalu buka http://localhost:4100"
+  fi
   echo
   echo "PASANG SELESAI."
   if systemctl is-active --quiet "$SVC"; then
@@ -196,6 +229,7 @@ perbarui() {
   systemctl stop "$SVC"
   cp -r "$new"/. "$APP/"; rm -rf "$new"
   systemctl start "$SVC"
+  if [ -f "/etc/systemd/system/$SVC-dashboard.service" ]; then systemctl restart "$SVC-dashboard" || true; fi
   for _ in $(seq 1 12); do
     sleep "$STEP"
     if journalctl -u "$SVC" --since "$since" -o cat --no-pager | grep -F 'Memantau semua target' >/dev/null; then
