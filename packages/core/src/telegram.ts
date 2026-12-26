@@ -13,18 +13,36 @@ export interface TelegramOptions {
   giveUpMs?: number;
 }
 
-export type CommandHandler = (args: string[], chatId: number) => Promise<string>;
+/** One inline button: `run` is the command it runs, without the slash ("sell <mint>"; Telegram allows 64 bytes). */
+export interface TgButton { text: string; run: string }
+export interface TgReply {
+  text: string;
+  /** inline buttons under the message, row by row */
+  buttons?: TgButton[][];
+  /** fixed keyboard at the bottom of the chat, row by row (labels set with `shortcut`) */
+  keyboard?: string[][];
+}
+export type CommandHandler = (args: string[], chatId: number) => Promise<string | TgReply>;
+
+interface TgMessage { message_id?: number; date: number; text?: string; chat: { id: number } }
+export interface TgUpdate {
+  update_id: number;
+  message?: TgMessage;
+  callback_query?: { id: string; data?: string; message?: { chat: { id: number } } };
+}
 
 /**
  * Minimal Telegram Bot API client (long polling, no webhook -> no inbound port).
  * Only chat IDs in the allowlist can run commands or receive alerts.
  */
 export class TelegramBot {
-  private readonly queue: { chatId: number; text: string; tries?: number; since?: number }[] = [];
+  private readonly queue: { chatId: number; text: string; markup?: object; tries?: number; since?: number }[] = [];
   private sending = false;
   private offset = 0;
   private polling = false;
   private readonly commands = new Map<string, CommandHandler>();
+  private readonly shortcuts = new Map<string, string>();
+  private readonly asks = new Map<number, { until: number; handler: (text: string) => Promise<string | TgReply> }>();
   private readonly fetchFn: typeof fetch;
   private readonly startedAt = Math.floor(Date.now() / 1000);
   private abort: AbortController | null = null;
@@ -35,6 +53,24 @@ export class TelegramBot {
 
   command(name: string, handler: CommandHandler) {
     this.commands.set(name.replace(/^\//, ""), handler);
+  }
+
+  /** A label of the fixed keyboard and the command it runs. */
+  shortcut(label: string, run: string) {
+    this.shortcuts.set(label, run);
+  }
+
+  /**
+   * The next plain message of this chat is a SECRET answer (a password): it goes to `handler` only and is deleted from
+   * the chat. Any command, or `ttlMs` passing, cancels the question.
+   */
+  askSecret(chatId: number, ttlMs: number, handler: (text: string) => Promise<string | TgReply>) {
+    this.asks.set(chatId, { until: Date.now() + ttlMs, handler });
+  }
+
+  /** The list Telegram shows when the user types "/". Not essential, so a failure is only logged. */
+  async setMenu(commands: { command: string; description: string }[]) {
+    await this.api("setMyCommands", { commands }).catch((err) => this.o.log?.warn({ err: (err as Error).message }, "telegram setMyCommands failed"));
   }
 
   private async api<T>(method: string, body: unknown, signal?: AbortSignal): Promise<T> {
@@ -68,7 +104,7 @@ export class TelegramBot {
       while (this.queue.length) {
         const m = this.queue[0]!;
         try {
-          await this.api("sendMessage", { chat_id: m.chatId, text: m.text, parse_mode: "HTML", disable_web_page_preview: true });
+          await this.api("sendMessage", { chat_id: m.chatId, text: m.text, parse_mode: "HTML", disable_web_page_preview: true, ...(m.markup ? { reply_markup: m.markup } : {}) });
           this.queue.shift();
         } catch (err) {
           const retryAfter = (err as { retryAfter?: number }).retryAfter;
@@ -96,39 +132,82 @@ export class TelegramBot {
   }
 
   /** Handles one update. Exposed for tests. Returns the reply text, if any. */
-  async handleUpdate(u: { update_id: number; message?: { date: number; text?: string; chat: { id: number } } }): Promise<string | null> {
+  async handleUpdate(u: TgUpdate): Promise<string | null> {
     this.offset = Math.max(this.offset, u.update_id + 1);
+    if (u.callback_query) return this.handleButton(u.callback_query);
     const msg = u.message;
-    if (!msg?.text?.startsWith("/")) return null;
+    if (!msg?.text) return null;
+    const chatId = msg.chat.id, allowed = this.o.allowedChatIds.includes(chatId);
     if (msg.date < this.startedAt - 5) return null; // ignore backlog from before start
-    if (!this.o.allowedChatIds.includes(msg.chat.id)) {
-      this.o.log?.warn({ chatId: msg.chat.id }, "telegram command from non-allowlisted chat ignored (add to TELEGRAM_ALLOWED_CHAT_IDS if this is you)");
+    const run = msg.text.startsWith("/") ? msg.text : allowed ? this.shortcuts.get(msg.text.trim()) : undefined;
+    if (run === undefined) {
+      const ask = allowed ? this.asks.get(chatId) : undefined;
+      if (!ask) return null;
+      this.asks.delete(chatId);
+      const deleted = msg.message_id === undefined ? false : await this.api("deleteMessage", { chat_id: chatId, message_id: msg.message_id }).then(() => true, () => false);
+      const late = Date.now() > ask.until;
+      return this.answer(chatId, async () => {
+        const r = late ? "⌛ Waktunya habis. Ulangi dari awal." : await ask.handler(msg.text!.trim());
+        if (deleted) return r;
+        const warn = "\n\n⚠️ Pesan password-mu gagal kuhapus. Hapus sendiri dari chat ini.";
+        return typeof r === "string" ? r + warn : { ...r, text: r.text + warn };
+      });
+    }
+    if (!allowed) {
+      this.o.log?.warn({ chatId }, "telegram command from non-allowlisted chat ignored (add to TELEGRAM_ALLOWED_CHAT_IDS if this is you)");
       return null;
     }
-    const [rawCmd, ...args] = msg.text.trim().split(/\s+/);
-    const cmd = rawCmd!.slice(1).split("@")[0]!.toLowerCase();
-    const h = this.commands.get(cmd);
-    let reply: string;
+    return this.run(run, chatId);
+  }
+
+  private async handleButton(q: NonNullable<TgUpdate["callback_query"]>): Promise<string | null> {
+    const chatId = q.message?.chat.id;
+    const ok = chatId !== undefined && this.o.allowedChatIds.includes(chatId);
+    // Stops the loading mark on the button. A press the bot answers late is refused by Telegram, which does not matter.
+    void this.api("answerCallbackQuery", { callback_query_id: q.id }).catch(() => null);
+    if (!ok || !q.data) return null;
+    return this.run(q.data, chatId);
+  }
+
+  private run(line: string, chatId: number): Promise<string> {
+    this.asks.delete(chatId);
+    const [rawCmd, ...args] = line.trim().split(/\s+/);
+    const h = this.commands.get(rawCmd!.replace(/^\//, "").split("@")[0]!.toLowerCase());
+    return this.answer(chatId, async () => (h ? h(args, chatId) : `Unknown command. Try /help`));
+  }
+
+  private async answer(chatId: number, f: () => Promise<string | TgReply>): Promise<string> {
+    let r: string | TgReply;
     try {
-      reply = h ? await h(args, msg.chat.id) : `Unknown command. Try /help`;
+      r = await f();
     } catch (err) {
-      reply = `Error: ${escapeHtml((err as Error).message)}`;
+      r = `Error: ${escapeHtml((err as Error).message)}`;
     }
-    this.queue.push({ chatId: msg.chat.id, text: reply });
+    const { text, buttons, keyboard }: TgReply = typeof r === "string" ? { text: r } : r;
+    const markup = buttons ? { inline_keyboard: buttons.map((row) => row.map((x) => ({ text: x.text, callback_data: x.run }))) }
+      : keyboard ? { keyboard: keyboard.map((row) => row.map((x) => ({ text: x }))), resize_keyboard: true, is_persistent: true } : undefined;
+    this.queue.push({ chatId, text, ...(markup ? { markup } : {}) });
     void this.flush();
-    return reply;
+    return text;
   }
 
   async startPolling() {
     if (this.polling) return;
     this.polling = true;
     let attempt = 0;
+    // Button presses carry no time of their own, so those waiting from before the start are dropped: nobody expects an
+    // old "sell everything" to run now.
+    let backlog = true;
     while (this.polling) {
       this.abort = new AbortController();
       try {
-        const updates = await this.api<any[]>("getUpdates", { offset: this.offset, timeout: 25, allowed_updates: ["message"] }, AbortSignal.any([this.abort.signal, AbortSignal.timeout(35_000)]));
+        const updates = await this.api<TgUpdate[]>("getUpdates", { offset: this.offset, timeout: backlog ? 0 : 25, allowed_updates: ["message", "callback_query"] }, AbortSignal.any([this.abort.signal, AbortSignal.timeout(35_000)]));
         attempt = 0;
-        for (const u of updates) await this.handleUpdate(u);
+        for (const u of updates) {
+          if (backlog && u.callback_query) this.offset = Math.max(this.offset, u.update_id + 1);
+          else await this.handleUpdate(u);
+        }
+        if (updates.length < 100) backlog = false;
       } catch (err) {
         if (!this.polling) break;
         attempt++;

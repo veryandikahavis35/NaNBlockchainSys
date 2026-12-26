@@ -41,6 +41,8 @@ Invoke-RestMethod http://127.0.0.1:4000/health
 
 ## v1.1.0-beta
 - **Modul**: aturan strategi (`packages/core/src/strategy.ts`), teks Telegram (`tg-format.ts`), pagar risiko (`risk.ts`), RPC cadangan (`rpc-failover.ts`) dan laporan hasil (`results.ts`) dipisah dari `scripts/paper-caller.ts`. Perilaku strategi tidak diubah.
-- **Simulasi default**: uang asli hanya bisa menyala kalau `TRADING_MODE=live` di `.env`. Tanpa itu dompet bot tidak dibuka. **Perubahan untuk yang sudah memakai uang asli: tambahkan `TRADING_MODE=live` ke `.env` di VPS.**
+- **Simulasi default**: uang asli hanya bisa menyala kalau `TRADING_MODE=live` atau `LIVE_PASSWORD` diisi di `.env`. Tanpa keduanya dompet bot tidak dibuka. **Perubahan untuk yang sudah memakai uang asli: tambahkan `TRADING_MODE=live` ke `.env` di VPS.**
+- **Tombol Telegram**: `/menu` membuka menu tombol, `/start` memasang tombol tetap di bawah chat, `/help` berisi bantuan per topik. Perintah lama tetap sama.
+- **Uang asli dari Telegram**: isi `LIVE_PASSWORD` (minimal 12 karakter) di `.env` VPS, lalu `/live`. Password diminta setiap kali uang asli dinyalakan (`/live`, `/mainnetlanjut`, `/modetidur`), pesannya dihapus dari chat, dan 3x salah mengunci 1 jam. `/simulasi` mematikan uang asli tanpa password.
 - **Jual diprioritaskan**: `HELIUS_SELL_RESERVE_PCT` (default 5) menyisakan kuota untuk menjual; jalur jual/uji kering pindah ke RPC cadangan otomatis kalau kuota utama habis atau RPC mati (`SOLANA_RPC_FALLBACK_URL`).
 - **Dashboard** (`apps/dashboard`, hanya baca, wajib login): `npm run start:dashboard`. Membaca folder `targets/` dan detak status `targets/paper-status.json` yang kini ditulis trader tiap 15 detik. Dari laptop: `ssh -L 4100:127.0.0.1:4100 user@vps`, lalu buka `http://localhost:4100`.

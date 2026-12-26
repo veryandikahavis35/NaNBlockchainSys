@@ -51,7 +51,7 @@ pasang() {
 
   echo "[4/5] .env (hanya variabel yang dipakai trader)"
   if [ -f "$SRC/solbot.env" ]; then
-    (umask 077; tr -d '\r' < "$SRC/solbot.env" | grep -E '^(SOLANA_RPC_URL|SOLANA_WS_URL|RPC_MAX_RPS|HELIUS_[A-Z_]+|TELEGRAM_BOT_TOKEN|TELEGRAM_ALLOWED_CHAT_IDS|PAPER_[A-Z_]+|REAL_[A-Z_]+|TRADING_MODE|SOLANA_RPC_FALLBACK_URL|DASHBOARD_[A-Z_]+)=' > "$APP/.env.baru") || die ".env tidak berisi variabel yang dibutuhkan"
+    (umask 077; tr -d '\r' < "$SRC/solbot.env" | grep -E '^(SOLANA_RPC_URL|SOLANA_WS_URL|RPC_MAX_RPS|HELIUS_[A-Z_]+|TELEGRAM_BOT_TOKEN|TELEGRAM_ALLOWED_CHAT_IDS|PAPER_[A-Z_]+|REAL_[A-Z_]+|TRADING_MODE|LIVE_PASSWORD|SOLANA_RPC_FALLBACK_URL|DASHBOARD_[A-Z_]+)=' > "$APP/.env.baru") || die ".env tidak berisi variabel yang dibutuhkan"
     mv "$APP/.env.baru" "$APP/.env"
     shred -u "$SRC/solbot.env" 2>/dev/null || rm -f "$SRC/solbot.env"
   fi

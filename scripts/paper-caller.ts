@@ -22,7 +22,7 @@
  */
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { AccountWatch, tradeKey, keySignature, QuotaGuard, makeFailoverRpc, tradingMode, quotaWarnPct, writeJsonAtomic, fetchUsage, isQuotaError, DryRunner, MainnetBook, extendUntil, parseMinutes, parseLossUsd, MainnetTrader, landedSwapPrice as landedPrice, loadWallet, type BuyResult, type SellResult, LogStream, Metrics, SolanaRpcProvider, TelegramBot, TxFetcher, isOpen, loadControl, loadPositions, resumeAt, saveControl, savePositions, short, toSaved, base58 as b58, decodeCurve, swapPrice, pumpTradeEvents, judge, parseMinHolders, summarize, type FilterRow, type LogEvent, type Tally, type Verdict, type CicilSnap, type CicilTodo, type RpcTransaction, type DryResult, type SavedPosition, type SignatureInfo } from "@swi/core";
+import { AccountWatch, tradeKey, keySignature, QuotaGuard, makeFailoverRpc, tradingMode, LiveLock, quotaWarnPct, writeJsonAtomic, fetchUsage, isQuotaError, DryRunner, MainnetBook, extendUntil, parseMinutes, parseLossUsd, MainnetTrader, landedSwapPrice as landedPrice, loadWallet, type BuyResult, type SellResult, LogStream, Metrics, SolanaRpcProvider, TelegramBot, type TgButton, TxFetcher, isOpen, loadControl, loadPositions, resumeAt, saveControl, savePositions, short, toSaved, base58 as b58, decodeCurve, swapPrice, pumpTradeEvents, judge, parseMinHolders, summarize, type FilterRow, type LogEvent, type Tally, type Verdict, type CicilSnap, type CicilTodo, type RpcTransaction, type DryResult, type SavedPosition, type SignatureInfo } from "@swi/core";
 import {
   esc, kfmt, usdSigned, pctSigned, tgHead, holdTxt, hhmmss, // notifikasi Telegram (packages/core/src/tg-format.ts)
   keysOf, isSigner, median, ownerDeltas, episodes, positionAt, QUOTE_MINTS, // strategi (packages/core/src/strategy.ts)
@@ -1037,10 +1037,14 @@ async function live(minutes: number) {
   // ---- MAINNET: real swaps with the bot's own wallet, only while switched on (see MAINNET at the top) ----
   let mainErr = "";
   const modeDecision = tradingMode();
-  console.log(`[mode] ${modeDecision.mode === "live" ? "UANG ASLI diizinkan" : "SIMULASI"} · ${modeDecision.why}`);
+  // With LIVE_PASSWORD in .env the user can go live from Telegram: the wallet is opened, but real buying needs the password.
+  const liveLock = new LiveLock(process.env.LIVE_PASSWORD);
+  const liveAllowed = !liveLock.problem && (modeDecision.mode === "live" || liveLock.ready);
+  if (liveLock.problem) console.log(`[mode] ${liveLock.problem}: uang asli dikunci`);
+  console.log(`[mode] ${modeDecision.mode === "live" ? "UANG ASLI diizinkan" : "SIMULASI"} · ${modeDecision.why}${liveLock.ready ? " · uang asli bisa dinyalakan di Telegram dengan password" : ""}`);
   const mainWallet = (() => {
-    if (modeDecision.mode !== "live") { mainErr = "mode simulasi (isi TRADING_MODE=live di .env kalau memang mau uang asli)"; return null; }
-    if (!existsSync(MAINNET.walletFile)) { mainErr = "dompet belum dibuat"; return null; }
+    if (!liveAllowed) { mainErr = liveLock.problem ?? "mode simulasi. Untuk bisa ganti ke uang asli dari Telegram, isi LIVE_PASSWORD di .env VPS lalu restart bot"; return null; }
+    if (!existsSync(MAINNET.walletFile)) { mainErr = "dompet belum dibuat (di VPS: sudo bash setup-vps.sh dompet)"; return null; }
     try { return loadWallet(MAINNET.walletFile); } catch (e) { mainErr = (e as Error).message; return null; }
   })();
   const main = mainWallet ? new MainnetTrader({ rpc: ownRpc("mainnet"), wallet: mainWallet, slippageBps: Math.round(REAL.slipTol * 1e4), priorityLamports: Math.round(REAL.prio * 1e9), sellWindowMs: MAINNET.sellWindowSec * 1000 }) : null;
@@ -1048,7 +1052,7 @@ async function live(minutes: number) {
   if (mBook) for (const p of mBook.data.positions) if (p.state !== "open") mBook.update(p.key, (x) => { x.state = "open"; }); // cut off by the restart: the sell reads the wallet first
   console.log(main ? `[mainnet] dompet ${main.address} · hanya ${[...MAINNET.labels].join(", ")} · $${MAINNET.usd}/trade · batas rugi $${MAINNET.dailyLossUsd}/hari · maks ${MAINNET.maxOpen} posisi · MATI sampai /mainnetlanjut` : `[mainnet] tidak aktif: ${mainErr}`);
   // ---- heartbeat for the web dashboard (read-only there): targets/paper-status.json every 15 s ----
-  const beat = () => { try { writeJsonAtomic("targets/paper-status.json", { at: new Date().toISOString(), mode: modeDecision.mode, stopped: control.stopped, mainnetEnabled: !!mBook?.enabled, mainnetOpen: mBook?.data.positions.length ?? 0, quotaPct: quota.usage?.usedPct ?? null, quotaExhausted: quota.exhausted, targets: liveTargets().map((x) => x.label) }); } catch { /* the dashboard just shows "no signal" */ } };
+  const beat = () => { try { writeJsonAtomic("targets/paper-status.json", { at: new Date().toISOString(), mode: mBook?.enabled ? "live" : modeDecision.mode, stopped: control.stopped, mainnetEnabled: !!mBook?.enabled, mainnetOpen: mBook?.data.positions.length ?? 0, quotaPct: quota.usage?.usedPct ?? null, quotaExhausted: quota.exhausted, targets: liveTargets().map((x) => x.label) }); } catch { /* the dashboard just shows "no signal" */ } };
   beat(); setInterval(beat, 15_000).unref();
   /**
    * Live price of the real positions for the dashboard (targets/mainnet-live.json): read from the curve every 2 s
@@ -1849,6 +1853,7 @@ async function live(minutes: number) {
   const posLine = (p: ReturnType<typeof openPositions>[number]) =>
     `• [${esc(p.T.label)}] ${tgLabel(p.mint)} · masuk ${p.st.entryMs ? clock(p.st.entryMs) : "?"} (${holdTxt(p.st.entryMs ? (Date.now() - p.st.entryMs) / 1000 : 0)})${p.st.sellAt ? ` · jual jam ${clock(p.st.sellAt)}` : ""}${p.st.closed ? " · <i>hanya sisa cicil</i>" : ""}`;
   if (tg) {
+    const back: TgButton[] = [{ text: "⬅️ Menu", run: "menu" }];
     tg.command("sell", async (args) => {
       const q = args.join(" ").trim().toLowerCase();
       const open = openPositions();
@@ -1896,11 +1901,16 @@ async function live(minutes: number) {
       return `🚨 <b>BERHENTI DARURAT</b>\n⛔ Tidak beli token baru.\n${k ? `🖐 Menjual semua ${k} posisi sekarang… hasilnya menyusul.` : "📭 Tidak ada posisi terbuka."}\n\n/lanjut → mulai beli lagi`;
     });
     /** Switches real buying on: normal (/mainnetlanjut), or with its own loss limit (/modetidur). */
-    const mainOn = async (sleepUsd: number | null) => {
+    const mainCheck = (sleepUsd: number | null): string | null => {
       if (!main || !mBook) return `💰 Mainnet tidak tersedia: ${esc(mainErr)}.`;
       if (control.stopped) return `⛔ Trader sedang dihentikan. Ketik /lanjut dulu, baru ${sleepUsd === null ? "/mainnetlanjut" : "/modetidur"}.`;
       if (quota.blocked) return `⛔ Mainnet tetap mati: kuota Helius ${quota.exhausted ? "habis" : esc(quotaTxt())}. Isi kuota atau ganti key dulu.`;
       if (mBook.limitHit) return `⛔ Batas rugi harian sudah tercapai (${esc(mainDay())}). Bisa dinyalakan lagi besok.`;
+      return null;
+    };
+    const mainOn = async (sleepUsd: number | null) => {
+      const no0 = mainCheck(sleepUsd);
+      if (no0 || !main || !mBook) return no0 ?? "";
       const [bal, sp] = await Promise.all([main.balanceSol().catch(() => null), solUsd().catch(() => sp0)]);
       if (sleepUsd === null) mBook.on(); else mBook.startSleep(sleepUsd);
       console.log(`[mainnet] DINYALAKAN lewat Telegram${sleepUsd === null ? "" : ` · mode tidur, batas rugi $${sleepUsd}`}`);
@@ -1910,7 +1920,28 @@ async function live(minutes: number) {
         `🎯 Hanya ${[...MAINNET.labels].map(esc).join(", ")} · $${MAINNET.usd}/trade · maksimal ${mBook.maxOpen} posisi`, "🪜 Jual ikut cicil target · /sell nama_token → jual sisanya", `📅 ${esc(mainDay())}`, mainGoalLine(), ...(no ? [`⚠️ ${esc(no)}`] : []),
         "Mati lagi otomatis kalau bot restart. /mainnetstop untuk mematikan."].join("\n");
     };
-    tg.command("mainnetlanjut", () => mainOn(null));
+    /** Every way to switch real buying on goes through here: with LIVE_PASSWORD set, the password is asked first. */
+    const askLive = async (sleepUsd: number | null, chatId: number) => {
+      const no = mainCheck(sleepUsd);
+      if (no) return no;
+      if (!liveLock.ready) return mainOn(sleepUsd); // TRADING_MODE=live without a password: as before
+      const locked = () => `🔒 Terlalu banyak password salah. Terkunci ${Math.ceil(liveLock.lockedMs / 60_000)} menit lagi.`;
+      if (liveLock.lockedMs) return locked();
+      if (chatId <= 0) return "🔒 Uang asli hanya bisa dinyalakan dari chat pribadi dengan bot, bukan dari grup.";
+      tg.askSecret(chatId, 120_000, async (pw) => {
+        const r = liveLock.try(pw);
+        if (r === "ok") return mainOn(sleepUsd);
+        console.log(`[mainnet] password salah di Telegram${r === "locked" ? " · terkunci" : ""}`);
+        if (r === "wrong") return { text: "❌ Password salah. Uang asli tetap mati.", buttons: [[{ text: "🔁 Coba lagi", run: sleepUsd === null ? "live" : `modetidur ${sleepUsd}` }, { text: "⬅️ Menu", run: "menu" }]] };
+        return locked();
+      });
+      return { text: [`🔐 <b>Nyalakan UANG ASLI?</b>`, `💵 $${MAINNET.usd}/trade · maksimal ${sleepUsd === null ? MAINNET.maxOpen : 1} posisi · hanya ${[...MAINNET.labels].map(esc).join(", ")}`,
+        `🛑 Batas rugi −$${MAINNET.dailyLossUsd}/hari${sleepUsd === null ? "" : ` · mode tidur −$${sleepUsd}`}`, "",
+        "Ketik password-nya sekarang (waktu 2 menit). Pesanmu langsung dihapus dari chat."].join("\n"), buttons: [[{ text: "✖️ Batal", run: "batal" }]] };
+    };
+    tg.command("mainnetlanjut", (_a, chatId) => askLive(null, chatId));
+    tg.command("live", (_a, chatId) => askLive(null, chatId));
+    tg.command("batal", async () => ({ text: "✖️ Dibatalkan. Tidak ada yang berubah.", buttons: [[{ text: "⬅️ Menu", run: "menu" }]] }));
     /** Ends sleep mode and real buying with it: going on without the limit the user set must be their own choice. */
     const sleepOff = () => {
       if (!mBook) return `💰 Mainnet tidak tersedia: ${esc(mainErr)}.`;
@@ -1922,10 +1953,10 @@ async function live(minutes: number) {
       return `⛔ <b>MODE TIDUR DIMATIKAN</b>: mainnet mati, tidak beli dengan uang asli.\n📊 Selama mode tidur: ${usdSigned(s.pnlUsd)} dari ${s.trades} trade (batas −$${s.limitUsd})\n${k ? `📂 ${k} posisi uang asli tetap dijual sesuai aturan (/sell untuk jual sekarang).` : "📭 Tidak ada posisi uang asli."}\n/mainnetlanjut → nyalakan mode biasa`;
     };
     tg.command("modetidurmati", async () => sleepOff());
-    tg.command("modetidur", async (args) => {
+    tg.command("modetidur", async (args, chatId) => {
       if (/^(mati|off|stop)$/i.test(args[0] ?? "")) return sleepOff();
       const usd = parseLossUsd(args.join(" "));
-      if (usd !== null) return mainOn(usd);
+      if (usd !== null) return askLive(usd, chatId);
       return `😴 Pakai: <code>/modetidur 4</code> → nyalakan uang asli dengan batas rugi bersih $4 (minimal $0.1).\nBatas tercapai → tunggu posisi kosong → mainnet mati sampai kamu nyalakan lagi.\n${mBook?.data.sleep ? `🟢 Sedang aktif${esc(sleepTxt())}\n/modetidurmati → matikan` : "⛔ Mode tidur sedang tidak aktif."}`;
     });
     tg.command("perpanjang", async (args) => {
@@ -1963,13 +1994,15 @@ async function live(minutes: number) {
         ...(g.reached ? [`✅ Tercapai ${esc(g.reached.slice(0, 16).replace("T", " "))} UTC`] : []),
         `📅 ${esc(mainDay())}`, "<i>/mainnettarget reset → simpan yang lama, mulai target baru</i>"].join("\n");
     });
-    tg.command("mainnetstop", async () => {
+    const mainStop = async () => {
       if (!mBook) return `💰 Mainnet tidak tersedia: ${esc(mainErr)}.`;
       mBook.off();
       console.log("[mainnet] DIMATIKAN lewat Telegram");
       const k = mBook.data.positions.length;
       return `⛔ <b>MAINNET MATI</b>: tidak beli dengan uang asli.\n${k ? `📂 ${k} posisi uang asli tetap dijual sesuai aturan (/sell untuk jual sekarang).` : "📭 Tidak ada posisi uang asli."}\n📅 ${esc(mainDay())}`;
-    });
+    };
+    tg.command("mainnetstop", mainStop);
+    tg.command("simulasi", async () => (mBook?.enabled ? mainStop() : "🧪 Bot memang sedang simulasi. Uang asli mati."));
     tg.command("mainnet", async () => {
       if (!main || !mBook) return `💰 Mainnet tidak tersedia: ${esc(mainErr)}.`;
       const [bal, sp] = await Promise.all([main.balanceSol().catch(() => null), solUsd().catch(() => sp0)]);
@@ -1996,7 +2029,9 @@ async function live(minutes: number) {
     });
     tg.command("posisi", async () => {
       const open = openPositions();
-      return open.length ? `📂 <b>Posisi devnet terbuka (${open.length})</b>\n${open.map(posLine).join("\n")}` : "📭 Tidak ada posisi devnet yang terbuka.";
+      if (!open.length) return { text: "📭 Tidak ada posisi devnet yang terbuka.", buttons: [back] };
+      const sells = [...new Set(open.map((p) => p.mint))].slice(0, 20).map((m) => [{ text: `🖐 Jual ${(names.get(m) ?? m.slice(0, 6)).slice(0, 30)}`, run: `sell ${m}` }]);
+      return { text: `📂 <b>Posisi devnet terbuka (${open.length})</b>\n${open.map(posLine).join("\n")}`, buttons: [...sells, back] };
     });
     tg.command("kering", async () => {
       const rows = dryRows(), buys = rows.filter((r) => r["action"] === "BUY"), sells = rows.filter((r) => r["action"] === "SELL");
@@ -2050,7 +2085,42 @@ async function live(minutes: number) {
         `<i>/target reset → simpan yang lama, mulai target baru</i>`,
       ].join("\n");
     });
-    tg.command("help", async () => "🤖 <b>Perintah devnet trader</b>\n/sell <i>nama_token</i> → jual paksa posisi itu sekarang\n/posisi → daftar posisi terbuka\n/status → keadaan trader\n/kering → hasil uji kering (order asli, tidak dikirim)\n/saringan → hasil trade yang lolos dan yang ditolak saringan\n/stop → berhenti beli token baru (posisi terbuka tetap dijaga)\n/darurat → berhenti beli dan jual semua sekarang\n/lanjut → mulai beli lagi\n/mainnetlanjut → nyalakan uang asli (hanya " + [...MAINNET.labels].join(", ") + ")\n/modetidur <i>dollar</i> → nyalakan uang asli dengan batas rugi, untuk ditinggal\n/modetidurmati → matikan mode tidur dan uang asli\n/mainnetstop → matikan uang asli\n/mainnet → status dompet uang asli\n/perpanjang <i>menit</i> → tahan posisi uang asli lebih lama (target jual → tetap ikut jual)\n/mainnettarget → target uang asli\n/target → progres target untung $" + goal.goalUsd + "\n/help → bantuan ini");
+    // ---- buttons: each one runs a command above, so typing and pressing always do the same ----
+    const menu = () => {
+      const on = !!mBook?.enabled;
+      const mode: TgButton = on ? { text: "🧪 Kembali ke simulasi", run: "simulasi" } : { text: "💰 Ganti ke uang asli 🔐", run: "live" };
+      return {
+        text: [`🤖 <b>Menu trader</b>`, on ? "💰 Mode: <b>UANG ASLI menyala</b>" : "🧪 Mode: <b>SIMULASI</b>", control.stopped ? "⛔ Sedang dihentikan: tidak beli token baru" : "🟢 Sedang jalan", `📂 Posisi terbuka: ${openPositions().length}`].join("\n"),
+        buttons: [
+          [{ text: "📊 Status", run: "status" }, { text: "📂 Posisi", run: "posisi" }],
+          [{ text: "🏆 Target untung", run: "target" }, { text: "🔎 Saringan", run: "saringan" }],
+          [{ text: "🧾 Uji kering", run: "kering" }, { text: "👛 Dompet uang asli", run: "mainnet" }],
+          [control.stopped ? { text: "▶️ Lanjut beli", run: "lanjut" } : { text: "⏸ Berhenti beli", run: "stop" }, { text: "🚨 Jual semua", run: "tanyadarurat" }],
+          [mode],
+          [{ text: "❓ Bantuan", run: "help" }],
+        ],
+      };
+    };
+    tg.command("menu", async () => menu());
+    tg.command("start", async () => ({ text: "👋 <b>Halo!</b> Tombol di bawah layar selalu ada untukmu.\nTekan <b>📋 Menu</b> untuk semua pilihan, atau <b>❓ Bantuan</b> kalau bingung.", keyboard: [["📋 Menu", "📊 Status"], ["📂 Posisi", "❓ Bantuan"]] }));
+    tg.command("tanyadarurat", async () => ({
+      text: `🚨 <b>Jual semua posisi sekarang?</b>\n${openPositions().length} posisi dijual${mBook?.data.positions.length ? `, termasuk ${mBook.data.positions.length} posisi uang asli` : ""}, dan bot berhenti membeli.`,
+      buttons: [[{ text: "✅ Ya, jual semua", run: "darurat" }, { text: "✖️ Batal", run: "batal" }]],
+    }));
+    const HELP: Record<string, [string, string]> = {
+      dasar: ["📘 Cara kerja", "📘 <b>Cara kerja bot</b>\n1. Bot memantau wallet target.\n2. Target beli token → bot ikut beli kalau token lolos saringan.\n3. Target jual, atau waktunya habis → bot ikut jual.\n\n🧪 <b>Simulasi</b>: semua dihitung dengan harga asli, tapi tidak ada uang yang dipakai.\n💰 <b>Uang asli</b>: bot membeli sungguhan dari dompetnya sendiri."],
+      pantau: ["📊 Memantau", "📊 <b>Memantau</b>\n/status → keadaan bot, kuota Helius, koneksi\n/posisi → posisi terbuka, dengan tombol jual\n/target → progres target untung $" + goal.goalUsd + "\n/saringan → hasil trade yang lolos dan yang ditolak\n/kering → order asli diuji tanpa dikirim"],
+      kendali: ["🎛 Mengendalikan", "🎛 <b>Mengendalikan</b>\n/stop → berhenti beli token baru, posisi terbuka tetap dijaga\n/lanjut → mulai beli lagi\n/sell <i>nama_token</i> → jual satu posisi sekarang\n/darurat → berhenti beli dan jual semua sekarang, <b>tanpa bertanya lagi</b>"],
+      uang: ["💰 Uang asli", "💰 <b>Uang asli</b> (hanya " + [...MAINNET.labels].map(esc).join(", ") + ")\n/live → nyalakan, " + (liveLock.ready ? "password diminta" : "butuh LIVE_PASSWORD di .env VPS") + " (sama dengan /mainnetlanjut)\n/simulasi → matikan uang asli (sama dengan /mainnetstop)\n/mainnet → saldo dompet dan hasil hari ini\n/modetidur <i>dollar</i> → nyalakan dengan batas rugi, untuk ditinggal\n/modetidurmati → matikan mode tidur dan uang asli\n/perpanjang <i>menit</i> → tahan posisi uang asli lebih lama\n/mainnettarget → target untung uang asli\n\n🛑 Batas rugi −$" + MAINNET.dailyLossUsd + "/hari. Uang asli selalu mati lagi setelah bot restart."],
+    };
+    tg.command("help", async (args) => {
+      const topics = Object.entries(HELP).map(([k, [title]]) => ({ text: title, run: `help ${k}` }));
+      const t = HELP[(args[0] ?? "").toLowerCase()];
+      return { text: t ? t[1] : "❓ <b>Bantuan</b>\nPilih yang ingin kamu ketahui:", buttons: [topics.slice(0, 2), topics.slice(2), back] };
+    });
+    for (const [label, run] of [["📋 Menu", "menu"], ["📊 Status", "status"], ["📂 Posisi", "posisi"], ["❓ Bantuan", "help"]] as const) tg.shortcut(label, run);
+    void tg.setMenu([["menu", "Menu tombol"], ["status", "Keadaan bot"], ["posisi", "Posisi terbuka"], ["target", "Progres target untung"], ["stop", "Berhenti beli token baru"], ["lanjut", "Mulai beli lagi"],
+      ["live", "Ganti ke uang asli (password)"], ["simulasi", "Kembali ke simulasi"], ["mainnet", "Dompet uang asli"], ["start", "Tampilkan tombol bawah"], ["help", "Bantuan"]].map(([command, description]) => ({ command: command!, description: description! })));
     void tg.startPolling();
   }
   console.log(`TARGET $${goal.goalUsd} (gabungan, tersimpan di ${GOAL_FILE}, sejak ${goal.since.slice(0, 16)}): ideal ${usdSigned(goal.ideal)} (${goal.n} trade) · realistis ${usdSigned(goal.real)} · cicil ${usdSigned(goal.cicil)}`);
@@ -2116,7 +2186,7 @@ async function live(minutes: number) {
     for (const t of T.backlog.splice(0)) onTrade(T, t);
     console.log(`${pre(T)} SIAP · beli barunya mulai diikuti`);
   }
-  say(`SEMUA TARGET SIAP · ${followed().length} target`, `✅ <b>Trader siap</b> · ${followed().length} target: ${followed().map((T) => esc(T.label)).join(", ")}${control.stopped ? "\n⛔ Masih dihentikan (/lanjut)" : ""}`);
+  say(`SEMUA TARGET SIAP · ${followed().length} target`, `✅ <b>Trader siap</b> · ${followed().length} target: ${followed().map((T) => esc(T.label)).join(", ")}${control.stopped ? "\n⛔ Masih dihentikan (/lanjut)" : ""}\n📋 /menu → tombol dan bantuan`);
   if (minutes > 0) { await sleep(minutes * 60_000); await stop(); }
 }
 
